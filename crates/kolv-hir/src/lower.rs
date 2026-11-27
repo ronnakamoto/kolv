@@ -399,6 +399,9 @@ impl LowerCtx {
         let is_fip = node.children().into_iter().any(|c| {
             c.kind() == SyntaxKind::Attribute && first_ident(&c).is_some_and(|t| t.text() == "fip")
         });
+        let is_test = node.children().into_iter().any(|c| {
+            c.kind() == SyntaxKind::Attribute && first_ident(&c).is_some_and(|t| t.text() == "test")
+        });
         let generic_params = Self::lower_generic_params(node);
 
         self.push_scope();
@@ -430,6 +433,7 @@ impl LowerCtx {
             name,
             is_pub,
             is_fip,
+            is_test,
             generic_params,
             params,
             ret_ty,

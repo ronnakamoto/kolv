@@ -159,7 +159,7 @@ pub enum InstKind {
     ConstInt(i64),
     ConstFloat(u64),
     ConstBool(bool),
-    ConstStr,
+    ConstStr(u32),
     ConstUnit,
     Copy(ValueId),
     LoadLocal(LocalSlot),
@@ -339,6 +339,7 @@ pub struct MirFn {
 pub struct MirModule {
     pub structs: FxHashMap<String, Vec<(String, Ty)>>,
     pub enums: FxHashMap<String, Vec<(String, Vec<Ty>)>>,
+    pub strings: Vec<String>,
     pub vtables: Vec<MirVtable>,
     pub functions: Vec<MirFn>,
 }
@@ -347,6 +348,7 @@ impl std::hash::Hash for MirModule {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.structs.len().hash(state);
         self.enums.len().hash(state);
+        self.strings.hash(state);
         self.vtables.hash(state);
         self.functions.hash(state);
     }
@@ -663,7 +665,7 @@ fn format_inst_kind(kind: &InstKind) -> String {
         InstKind::ConstInt(n) => format!("const.int {n}"),
         InstKind::ConstFloat(b) => format!("const.f64 0x{b:016x}"),
         InstKind::ConstBool(b) => format!("const.bool {b}"),
-        InstKind::ConstStr => "const.str".to_owned(),
+        InstKind::ConstStr(id) => format!("const.str #{id}"),
         InstKind::ConstUnit => "const.unit".to_owned(),
         InstKind::Copy(v) => format!("copy {v}"),
         InstKind::LoadLocal(s) => format!("load {s}"),

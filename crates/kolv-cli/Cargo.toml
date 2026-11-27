@@ -25,6 +25,7 @@ kolv-hir.workspace = true
 kolv-ksum.workspace = true
 kolv-lsp.workspace = true
 kolv-mir.workspace = true
+kolv-pkg.workspace = true
 kolv-span.workspace = true
 kolv-syntax.workspace = true
 kolv-types.workspace = true

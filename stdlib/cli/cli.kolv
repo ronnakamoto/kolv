@@ -1,0 +1,59 @@
+# Pure-compute declarative CLI specification and argument inspection helpers.
+
+enum CliError:
+    UnknownFlag
+    MissingValue
+    HelpRequested
+
+struct FlagSpec:
+    short_char: Int
+    takes_value: Bool
+
+struct CliSpec:
+    name: Str
+    summary: Str
+    flag_count: Int
+
+struct ParsedFlags:
+    help: Bool
+    verbose: Bool
+    positional_count: Int
+
+fn cli_is_help_requested() -> Bool:
+    let n = cli_argc()
+    for i in 0..n:
+        if cli_arg_eq(i, "--help") or cli_arg_eq(i, "-h"):
+            return true
+    return false
+
+fn cli_has_flag(flag: in Str) -> Bool:
+    let n = cli_argc()
+    for i in 0..n:
+        if cli_arg_eq(i, flag):
+            return true
+    return false
+
+fn cli_parse_standard() -> ParsedFlags:
+    return ParsedFlags(
+        help: cli_is_help_requested(),
+        verbose: cli_has_flag("--verbose"),
+        positional_count: cli_argc(),
+    )
+
+fn cli_validate_slice(bytes: in Slice[U8]) -> Int:
+    let n = bytes.len()
+    if n == 0:
+        return -1
+    if bytes[0].to_int() == 45:
+        if n >= 2:
+            if bytes[1].to_int() == 45 or bytes[1].to_int() == 104:
+                return 0
+        return -2
+    return 1
+
+@test
+fn test_cli_validation():
+    assert_eq_int(cli_validate_slice("--help".as_bytes()), 0)
+    assert_eq_int(cli_validate_slice("-h".as_bytes()), 0)
+    assert_eq_int(cli_validate_slice("fetch".as_bytes()), 1)
+    assert_eq_int(cli_validate_slice("".as_bytes()), -1)

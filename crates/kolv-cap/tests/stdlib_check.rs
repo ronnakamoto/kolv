@@ -44,6 +44,29 @@ fn all_foundational_stdlib_modules_parse_lower_typecheck_and_verify() {
             "sync/channel.kolv",
             include_str!("../../../stdlib/sync/channel.kolv"),
         ),
+        ("io/io.kolv", include_str!("../../../stdlib/io/io.kolv")),
+        (
+            "json/json.kolv",
+            include_str!("../../../stdlib/json/json.kolv"),
+        ),
+        (
+            "http/http.kolv",
+            include_str!("../../../stdlib/http/http.kolv"),
+        ),
+        ("cli/cli.kolv", include_str!("../../../stdlib/cli/cli.kolv")),
+        (
+            "testing/testing.kolv",
+            include_str!("../../../stdlib/testing/testing.kolv"),
+        ),
+        ("ffi/ffi.kolv", include_str!("../../../stdlib/ffi/ffi.kolv")),
+        (
+            "arrow_c/arrow_c.kolv",
+            include_str!("../../../stdlib/arrow_c/arrow_c.kolv"),
+        ),
+        (
+            "dlpack/dlpack.kolv",
+            include_str!("../../../stdlib/dlpack/dlpack.kolv"),
+        ),
     ];
 
     for (idx, (name, src)) in files.iter().enumerate() {

@@ -18,8 +18,10 @@ A statically typed, AOT-compiled programming language built on Mutable Value Sem
 - `crates/kolv-ksum` — Versioned `.ksum` binary module summaries, interprocedural RC elision metadata, and content-addressed CGU cache.
 - `crates/kolv-explain` — Machine- and human-readable ownership, RC, `@fip`, DPS, TRMC, and `Capsule` detach diagnostics (`kolv explain`).
 - `crates/kolv-lsp` — Incremental LSP server (`kolv lsp`) backed by `kolv-db` with quick-fixes, explain hovers, and inlay hints.
-- `crates/kolv-cli` — Unified compiler CLI (`kolv run`, `repl`, `build`, `check`, `fmt`, `explain`, `lsp`, `clean`, `test`).
+- `crates/kolv-pkg` — Package manifest (`kolv.toml`), deterministic SHA-256 `kolv.lock`, offline vendoring, layered DAG workspace builder, and parallel `@test` runner.
+- `crates/kolv-cli` — Unified compiler CLI (`kolv new`, `add`, `pkg`, `test`, `run`, `repl`, `build`, `check`, `fmt`, `explain`, `lsp`, `clean`).
 - `editors/vscode/` — Thin VS Code extension with TextMate grammar and LSP integration.
+- `examples/http_json_cli/` — Standalone Kolv CLI example covering argument handling, HTTP status parsing, and RFC 8259 JSON root validation.
 - `benchmarks/shootout/` — Rules-aligned Computer Language Benchmarks Game corpus (`nbody`, `fannkuch_redux`, `binary_trees`, `spectral_norm`, `k_nucleotide`, `mandelbrot`).
 - `benchmarks/adversarial/` — Ownership, memory, and latency adversarial benchmarks (`rc_contention`, `deep_graph_arena`, `ast_rewrite_fip`).
 - `benchmarks/compile_scale/` — Synthetic multi-module workspace generator and 100k LOC incremental compile benchmark harness.
@@ -27,9 +29,9 @@ A statically typed, AOT-compiled programming language built on Mutable Value Sem
 - `tests/lsp_e2e/` — JSON-RPC stdio end-to-end LSP tests and incremental latency benchmark.
 - `tests/m1_stress/` — Native execution, COW, Arena, `@fip` TRMC/reuse, parallel `Capsule`, and zero-copy C FFI stress suite.
 - `tests/ui/codegen/` — LLVM `noalias`/SIMD auto-vectorization, TPDE-legal IR subset, and WASM Component fixtures.
-- `runtime/kolv-rt-core` — Zero-runtime `#![no_std]` C-ABI core (headers, allocator hooks, COW detach, foreign buffer views).
-- `runtime/kolv-rt-sched` — Opt-in structured concurrency pool, `Capsule[T]`, `Channel[T]`, and lexical capability handler stacks.
-- `stdlib/` — Foundational Kolv libraries (`core`, `collections`, `arena`, `sync`).
+- `runtime/kolv-rt-core` — Zero-runtime `#![no_std]` C-ABI core (headers, allocator hooks, COW detach, foreign buffer views, Arrow C Data/Device & DLPack ABI structs).
+- `runtime/kolv-rt-sched` — Opt-in structured concurrency pool, `Capsule[T]`, `Channel[T]`, HTTP/1.1 client, and lexical capability handler stacks.
+- `stdlib/` — Foundational Kolv v1 libraries (`core`, `collections`, `arena`, `sync`, `io`, `json`, `http`, `cli`, `testing`, `ffi`, `arrow_c`, `dlpack`).
 
 ## Building & Testing
 

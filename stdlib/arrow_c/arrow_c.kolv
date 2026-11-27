@@ -1,0 +1,126 @@
+# Apache Arrow C Data & C Device Data Interface (`arrow/c/abi.h`).
+
+struct ArrowSchema:
+    format_ptr: Int
+    name_ptr: Int
+    metadata_ptr: Int
+    flags: Int
+    n_children: Int
+    children_ptr: Int
+    dictionary_ptr: Int
+    release_fn: Int
+    private_data: Int
+
+struct ArrowArray:
+    length: Int
+    null_count: Int
+    offset: Int
+    n_buffers: Int
+    n_children: Int
+    buffers_ptr: Int
+    children_ptr: Int
+    dictionary_ptr: Int
+    release_fn: Int
+    private_data: Int
+
+struct ArrowDeviceArray:
+    length: Int
+    null_count: Int
+    offset: Int
+    n_buffers: Int
+    n_children: Int
+    buffers_ptr: Int
+    children_ptr: Int
+    dictionary_ptr: Int
+    release_fn: Int
+    private_data: Int
+    device_id: Int
+    device_type: Int
+    sync_event: Int
+    reserved0: Int
+    reserved1: Int
+    reserved2: Int
+
+struct ArrowArrayStream:
+    get_schema_fn: Int
+    get_next_fn: Int
+    get_last_error_fn: Int
+    release_fn: Int
+    private_data: Int
+
+fn arrow_schema_sizeof() -> Int:
+    return 72
+
+fn arrow_schema_offset_format() -> Int:
+    return 0
+
+fn arrow_schema_offset_flags() -> Int:
+    return 24
+
+fn arrow_schema_offset_n_children() -> Int:
+    return 32
+
+fn arrow_schema_offset_release() -> Int:
+    return 56
+
+fn arrow_schema_offset_private_data() -> Int:
+    return 64
+
+fn arrow_array_sizeof() -> Int:
+    return 80
+
+fn arrow_array_offset_length() -> Int:
+    return 0
+
+fn arrow_array_offset_null_count() -> Int:
+    return 8
+
+fn arrow_array_offset_offset() -> Int:
+    return 16
+
+fn arrow_array_offset_n_buffers() -> Int:
+    return 24
+
+fn arrow_array_offset_buffers() -> Int:
+    return 40
+
+fn arrow_array_offset_release() -> Int:
+    return 64
+
+fn arrow_array_offset_private_data() -> Int:
+    return 72
+
+fn arrow_device_array_sizeof() -> Int:
+    return 128
+
+fn arrow_device_array_offset_device_id() -> Int:
+    return 80
+
+fn arrow_device_array_offset_device_type() -> Int:
+    return 88
+
+fn arrow_device_array_offset_sync_event() -> Int:
+    return 96
+
+fn arrow_device_array_offset_reserved() -> Int:
+    return 104
+
+fn arrow_array_stream_sizeof() -> Int:
+    return 40
+
+fn arrow_array_stream_offset_get_schema() -> Int:
+    return 0
+
+fn arrow_array_stream_offset_get_next() -> Int:
+    return 8
+
+fn arrow_array_stream_offset_release() -> Int:
+    return 24
+
+@test
+fn test_arrow_c_abi_sizes():
+    assert_eq_int(arrow_schema_sizeof(), 72)
+    assert_eq_int(arrow_array_sizeof(), 80)
+    assert_eq_int(arrow_device_array_sizeof(), 128)
+    assert_eq_int(arrow_array_stream_sizeof(), 40)
+    assert_eq_int(arrow_device_array_offset_sync_event(), 96)

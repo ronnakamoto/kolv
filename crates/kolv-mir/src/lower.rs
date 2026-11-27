@@ -46,6 +46,8 @@ pub fn lower_hir_to_mir(
         bundle_call_modes: FxHashMap::default(),
     };
 
+    let mut strings = Vec::new();
+    let mut string_map = FxHashMap::default();
     let mut functions = Vec::new();
     for func in &module.functions {
         if func.body.is_none() {
@@ -61,6 +63,8 @@ pub fn lower_hir_to_mir(
             safety,
             summary: sum,
             structs: &structs,
+            strings: &mut strings,
+            string_map: &mut string_map,
         };
         functions.push(FnBuilder::lower_fn(ctx, func));
     }
@@ -68,6 +72,7 @@ pub fn lower_hir_to_mir(
     MirModule {
         structs,
         enums,
+        strings,
         vtables: Vec::new(),
         functions,
     }
@@ -79,6 +84,8 @@ struct LowerCtx<'a> {
     safety: &'a CapCheckResult,
     summary: &'a FnSafetySummary,
     structs: &'a FxHashMap<String, Vec<(String, Ty)>>,
+    strings: &'a mut Vec<String>,
+    string_map: &'a mut FxHashMap<String, u32>,
 }
 
 struct FnBuilder<'a> {
@@ -545,6 +552,11 @@ impl<'a> FnBuilder<'a> {
             return;
         }
 
+        if let ExprKind::Field { base, name } = &self.ctx.module.expr(target).kind {
+            self.lower_field_assign(op, *base, name, rhs_val, &rhs_ty, span);
+            return;
+        }
+
         if let ExprKind::Path {
             local: Some(lid), ..
         } = &self.ctx.module.expr(target).kind
@@ -568,6 +580,54 @@ impl<'a> FnBuilder<'a> {
                 Provenance::new(PassTag::Lowering, "store local"),
             );
         }
+    }
+
+    fn lower_field_assign(
+        &mut self,
+        op: AssignOp,
+        base: ExprId,
+        field: &str,
+        rhs_val: ValueId,
+        rhs_ty: &Ty,
+        span: Span,
+    ) {
+        let base_val = self.lower_expr(base);
+        let base_ty = self.value_ty(base_val).clone();
+        let field_idx = match &base_ty {
+            Ty::Named { name, .. } => self
+                .ctx
+                .structs
+                .get(name)
+                .and_then(|fs| fs.iter().position(|(fname, _)| fname == field))
+                .unwrap_or(0),
+            _ => 0,
+        };
+        let field_offset = 1 + u32::try_from(field_idx).unwrap_or(0);
+        let final_v = if op == AssignOp::Assign {
+            rhs_val
+        } else {
+            let cur = self.emit_val(
+                rhs_ty.clone(),
+                InstKind::FieldProj {
+                    base: base_val,
+                    field: field.to_owned(),
+                    mutable: false,
+                },
+                span,
+                Provenance::new(PassTag::Lowering, "load compound-assign field"),
+            );
+            apply_assign_op(self, op, cur, rhs_val, rhs_ty, span)
+        };
+        self.emit_void(
+            Ty::Unit,
+            InstKind::DestWrite {
+                dest: base_val,
+                field_offset,
+                value: final_v,
+            },
+            span,
+            Provenance::new(PassTag::Lowering, format!("write struct field `{field}`")),
+        );
     }
 
     fn lower_for(&mut self, pat: PatId, iter: ExprId, body: &[StmtId], span: Span) {
@@ -722,7 +782,14 @@ impl<'a> FnBuilder<'a> {
         let ty = self.expr_ty(id);
         let span = expr.span;
         match &expr.kind {
-            ExprKind::Literal { lit, .. } => self.lower_literal(*lit, &ty, span),
+            ExprKind::Literal { lit, raw } => {
+                let kind = *lit;
+                if kind == Literal::Str {
+                    let s = unescape_kolv_string(raw);
+                    return self.lower_str_literal(s, &ty, span);
+                }
+                self.lower_literal(kind, &ty, span)
+            }
             ExprKind::Path { name, local } => self.lower_path_expr(name, *local, ty, span),
             ExprKind::Unary { op, expr: inner } => {
                 let val = self.lower_expr(*inner);
@@ -870,7 +937,7 @@ impl<'a> FnBuilder<'a> {
             Literal::Int(n) => InstKind::ConstInt(n),
             Literal::FloatBits(b) => InstKind::ConstFloat(b),
             Literal::Bool(b) => InstKind::ConstBool(b),
-            Literal::Str => InstKind::ConstStr,
+            Literal::Str => InstKind::ConstStr(0),
         };
         self.emit_val(
             ty.clone(),
@@ -880,6 +947,53 @@ impl<'a> FnBuilder<'a> {
         )
     }
 
+    fn lower_str_literal(&mut self, value: String, ty: &Ty, span: Span) -> ValueId {
+        let idx = if let Some(&existing) = self.ctx.string_map.get(&value) {
+            existing
+        } else {
+            let id = u32::try_from(self.ctx.strings.len()).unwrap_or(0);
+            self.ctx.strings.push(value.clone());
+            self.ctx.string_map.insert(value, id);
+            id
+        };
+        self.emit_val(
+            ty.clone(),
+            InstKind::ConstStr(idx),
+            span,
+            Provenance::new(PassTag::Lowering, "string literal"),
+        )
+    }
+}
+
+fn unescape_kolv_string(raw: &str) -> String {
+    let inner = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(raw);
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('0') => out.push('\0'),
+                Some('\\') | None => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+impl FnBuilder<'_> {
     fn lower_call(
         &mut self,
         call_id: ExprId,
@@ -1503,6 +1617,18 @@ fn collect_module_types(
     structs: &mut FxHashMap<String, Vec<(String, Ty)>>,
     enums: &mut FxHashMap<String, Vec<(String, Vec<Ty>)>>,
 ) {
+    enums.entry("Option".to_owned()).or_insert_with(|| {
+        vec![
+            ("Some".to_owned(), vec![Ty::Param("T".to_owned())]),
+            ("None".to_owned(), Vec::new()),
+        ]
+    });
+    enums.entry("Result".to_owned()).or_insert_with(|| {
+        vec![
+            ("Ok".to_owned(), vec![Ty::Param("T".to_owned())]),
+            ("Err".to_owned(), vec![Ty::Param("E".to_owned())]),
+        ]
+    });
     for st in &module.structs {
         let gps: Vec<String> = st.generic_params.iter().map(|g| g.name.clone()).collect();
         let fields = st

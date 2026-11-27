@@ -227,6 +227,51 @@ impl<'a> TypeChecker<'a> {
                 is_fip: false,
             },
         );
+        for (name, params, ret, is_fip) in [
+            ("alloc_count", Vec::new(), Ty::Int, true),
+            ("reset_alloc_count", Vec::new(), Ty::Unit, true),
+            ("cli_argc", Vec::new(), Ty::Int, false),
+            (
+                "assert_eq_int",
+                vec![
+                    ("actual".to_owned(), PassMode::In, Ty::Int),
+                    ("expected".to_owned(), PassMode::In, Ty::Int),
+                ],
+                Ty::Unit,
+                false,
+            ),
+            (
+                "assert_true",
+                vec![("cond".to_owned(), PassMode::In, Ty::Bool)],
+                Ty::Unit,
+                false,
+            ),
+            (
+                "println",
+                vec![("msg".to_owned(), PassMode::In, Ty::Str)],
+                Ty::Unit,
+                false,
+            ),
+            (
+                "cli_arg_eq",
+                vec![
+                    ("idx".to_owned(), PassMode::In, Ty::Int),
+                    ("expected".to_owned(), PassMode::In, Ty::Str),
+                ],
+                Ty::Bool,
+                false,
+            ),
+        ] {
+            self.fn_sigs.insert(
+                name.to_owned(),
+                FnSig {
+                    generic_params: Vec::new(),
+                    params,
+                    ret,
+                    is_fip,
+                },
+            );
+        }
     }
 
     fn predeclare_interface(&mut self, iface: &ModuleInterface) {
@@ -1197,6 +1242,16 @@ impl<'a> TypeChecker<'a> {
         span: Span,
     ) -> Option<Ty> {
         let resolved = self.table.resolve(base_ty);
+        if resolved == Ty::Str {
+            return match method {
+                "len" => Some(Ty::Int),
+                "as_bytes" => Some(Ty::Named {
+                    name: "Slice".to_owned(),
+                    args: vec![Ty::U8],
+                }),
+                _ => None,
+            };
+        }
         if resolved.is_numeric() {
             let conv = match method {
                 "to_f64" | "sqrt" => Some(Ty::F64),

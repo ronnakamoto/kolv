@@ -6,8 +6,9 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use clap::{Arg, ArgAction, ArgMatches, Command};
 use kolv_cap::check_module_safety;
-use kolv_codegen_cranelift::{JitEngine, JitResult, emit_aot_object};
+use kolv_codegen_cranelift::{JitEngine, JitResult, emit_aot_object, jit};
 use kolv_codegen_llvm::{
     BackendMode, WasmOptions, WasmTarget, emit_release_artifact, emit_thinlto_bitcode_only,
     emit_wasm_artifact,
@@ -18,6 +19,10 @@ use kolv_fmt::format_source;
 use kolv_hir::{ModuleInterface, lower_source};
 use kolv_ksum::{CguCache, KSUM_ABI_VERSION, build_ksum, stable_hash};
 use kolv_mir::{ExplainStats, ExternalFnSummary, MirModule, lower_and_optimize_mir_with_summaries};
+use kolv_pkg::{
+    DepSpec, PkgBuildOptions, add_dependency_to_manifest, build_workspace, resolve_workspace,
+    run_tests, scaffold_new_package, vendor_workspace,
+};
 use kolv_span::{FileId, SourceMap};
 use kolv_types::typecheck_hir;
 
@@ -27,6 +32,420 @@ pub struct CliOutcome {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
+}
+
+pub fn test_subcommand() -> Command {
+    Command::new("test")
+        .about("Discover and execute `@test` and `test_*` suites in parallel")
+        .arg(
+            Arg::new("paths")
+                .num_args(0..)
+                .value_parser(clap::value_parser!(PathBuf)),
+        )
+        .arg(Arg::new("filter").long("filter").value_name("PATTERN"))
+        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue))
+}
+
+pub fn new_subcommand() -> Command {
+    Command::new("new")
+        .about("Scaffold a new Kolv package (`kolv.toml` and starter source)")
+        .arg(Arg::new("name").required(true))
+        .arg(Arg::new("lib").long("lib").action(ArgAction::SetTrue))
+        .arg(
+            Arg::new("dir")
+                .long("dir")
+                .value_name("PATH")
+                .value_parser(clap::value_parser!(PathBuf)),
+        )
+}
+
+pub fn add_subcommand() -> Command {
+    Command::new("add")
+        .about("Add or update a dependency in `kolv.toml`")
+        .arg(Arg::new("name").required(true))
+        .arg(Arg::new("path").long("path").value_name("PATH"))
+        .arg(Arg::new("version").long("version").value_name("REQ"))
+        .arg(Arg::new("git").long("git").value_name("URL"))
+        .arg(Arg::new("tag").long("tag").value_name("TAG"))
+        .arg(Arg::new("rev").long("rev").value_name("REV"))
+        .arg(
+            Arg::new("manifest")
+                .long("manifest")
+                .value_name("PATH")
+                .value_parser(clap::value_parser!(PathBuf)),
+        )
+}
+
+pub fn pkg_subcommand() -> Command {
+    Command::new("pkg")
+        .about("Manage workspace lockfile, offline vendoring, and DAG inspection")
+        .subcommand_required(true)
+        .arg(
+            Arg::new("manifest")
+                .long("manifest")
+                .global(true)
+                .value_name("PATH")
+                .value_parser(clap::value_parser!(PathBuf)),
+        )
+        .arg(
+            Arg::new("vendor-dir")
+                .long("vendor-dir")
+                .global(true)
+                .value_name("PATH")
+                .value_parser(clap::value_parser!(PathBuf)),
+        )
+        .subcommand(
+            Command::new("fetch")
+                .about("Resolve deps, write `kolv.lock`, and vendor offline sources"),
+        )
+        .subcommand(Command::new("update").about("Refresh `kolv.lock` to latest versions"))
+        .subcommand(Command::new("tree").about("Display resolved DAG layers and link modes"))
+}
+
+pub fn run_test_matches(m: &ArgMatches) -> CliOutcome {
+    let paths: Vec<PathBuf> = m
+        .get_many::<PathBuf>("paths")
+        .map_or_else(Vec::new, |vals| vals.cloned().collect());
+    let filter = m.get_one::<String>("filter").map(String::as_str);
+    let json_mode = m.get_flag("json");
+    run_tests_cmd(&paths, filter, json_mode)
+}
+
+pub fn run_new_matches(m: &ArgMatches) -> CliOutcome {
+    let name = m.get_one::<String>("name").map_or("", String::as_str);
+    let is_lib = m.get_flag("lib");
+    let dir = m.get_one::<PathBuf>("dir").map(PathBuf::as_path);
+    run_new(name, is_lib, dir)
+}
+
+pub fn run_add_matches(m: &ArgMatches) -> CliOutcome {
+    let name = m.get_one::<String>("name").map_or("", String::as_str);
+    let manifest = m
+        .get_one::<PathBuf>("manifest")
+        .map_or_else(|| Path::new("kolv.toml"), PathBuf::as_path);
+    let spec = DepSpec {
+        version: m.get_one::<String>("version").cloned(),
+        path: m.get_one::<String>("path").cloned(),
+        git: m.get_one::<String>("git").cloned(),
+        tag: m.get_one::<String>("tag").cloned(),
+        rev: m.get_one::<String>("rev").cloned(),
+        ..DepSpec::default()
+    };
+    run_add(name, manifest, spec)
+}
+
+pub fn run_pkg_matches(m: &ArgMatches) -> CliOutcome {
+    let manifest = m
+        .get_one::<PathBuf>("manifest")
+        .map_or_else(|| Path::new("kolv.toml"), PathBuf::as_path);
+    let vendor_dir = m.get_one::<PathBuf>("vendor-dir").map(PathBuf::as_path);
+    match m.subcommand() {
+        Some((action @ ("fetch" | "update" | "tree"), _)) => run_pkg(action, manifest, vendor_dir),
+        _ => CliOutcome {
+            exit_code: 1,
+            stderr: "unknown `kolv pkg` subcommand\n".to_owned(),
+            ..CliOutcome::default()
+        },
+    }
+}
+
+pub fn run_file_matches(m: &ArgMatches) -> CliOutcome {
+    let file = m
+        .get_one::<PathBuf>("file")
+        .map_or_else(|| Path::new(""), PathBuf::as_path);
+    let fn_name = m.get_one::<String>("fn").map(String::as_str);
+    let args: Vec<String> = m
+        .get_many::<String>("args")
+        .map_or_else(Vec::new, |vals| vals.cloned().collect());
+    run_file_with_args(file, fn_name, &args)
+}
+
+pub fn run_tests_cmd(paths: &[PathBuf], filter: Option<&str>, json_mode: bool) -> CliOutcome {
+    let effective = if paths.is_empty() {
+        vec![PathBuf::from(".")]
+    } else {
+        paths.to_vec()
+    };
+    match run_tests(&effective, filter) {
+        Ok(report) => {
+            let stdout = if json_mode {
+                serde_json::to_string_pretty(&report).map_or_else(
+                    |_| report.format_text(),
+                    |mut json| {
+                        json.push('\n');
+                        json
+                    },
+                )
+            } else {
+                report.format_text()
+            };
+            CliOutcome {
+                exit_code: i32::from(report.failed > 0),
+                stdout,
+                stderr: String::new(),
+            }
+        }
+        Err(err) => CliOutcome {
+            exit_code: 1,
+            stderr: format!("{err}\n"),
+            ..CliOutcome::default()
+        },
+    }
+}
+
+pub fn run_new(name: &str, is_lib: bool, dir: Option<&Path>) -> CliOutcome {
+    let parent = dir.unwrap_or_else(|| Path::new("."));
+    match scaffold_new_package(parent, name, is_lib) {
+        Ok(pkg_dir) => CliOutcome {
+            exit_code: 0,
+            stdout: format!("created package `{name}` at {}\n", pkg_dir.display()),
+            stderr: String::new(),
+        },
+        Err(err) => CliOutcome {
+            exit_code: 1,
+            stderr: format!("{err}\n"),
+            ..CliOutcome::default()
+        },
+    }
+}
+
+pub fn run_add(name: &str, manifest: &Path, spec: DepSpec) -> CliOutcome {
+    if spec.path.is_none() && spec.version.is_none() && spec.git.is_none() {
+        return CliOutcome {
+            exit_code: 1,
+            stderr: "specify at least one source (`--path`, `--version`, or `--git`)\n".to_owned(),
+            ..CliOutcome::default()
+        };
+    }
+    match add_dependency_to_manifest(manifest, name, spec) {
+        Ok(()) => CliOutcome {
+            exit_code: 0,
+            stdout: format!("added dependency `{name}` to {}\n", manifest.display()),
+            stderr: String::new(),
+        },
+        Err(err) => CliOutcome {
+            exit_code: 1,
+            stderr: format!("{err}\n"),
+            ..CliOutcome::default()
+        },
+    }
+}
+
+pub fn run_pkg(action: &str, manifest: &Path, vendor_dir: Option<&Path>) -> CliOutcome {
+    let graph = match resolve_workspace(manifest) {
+        Ok(g) => g,
+        Err(err) => {
+            return CliOutcome {
+                exit_code: 1,
+                stderr: format!("{err}\n"),
+                ..CliOutcome::default()
+            };
+        }
+    };
+    let lock_path = graph.root.join("kolv.lock");
+    match action {
+        "fetch" => {
+            if let Err(err) = fs::write(&lock_path, graph.lockfile.render()) {
+                return CliOutcome {
+                    exit_code: 1,
+                    stderr: format!("failed writing {}: {err}\n", lock_path.display()),
+                    ..CliOutcome::default()
+                };
+            }
+            let target_vendor =
+                vendor_dir.map_or_else(|| graph.root.join("vendor"), Path::to_path_buf);
+            match vendor_workspace(&graph, &target_vendor) {
+                Ok(dirs) => CliOutcome {
+                    exit_code: 0,
+                    stdout: format!(
+                        "locked {} packages -> {}\nvendored {} packages -> {}\n",
+                        graph.lockfile.packages.len(),
+                        lock_path.display(),
+                        dirs.len(),
+                        target_vendor.display(),
+                    ),
+                    stderr: String::new(),
+                },
+                Err(err) => CliOutcome {
+                    exit_code: 1,
+                    stderr: format!("{err}\n"),
+                    ..CliOutcome::default()
+                },
+            }
+        }
+        "update" => match fs::write(&lock_path, graph.lockfile.render()) {
+            Ok(()) => CliOutcome {
+                exit_code: 0,
+                stdout: format!(
+                    "updated {} ({} packages)\n",
+                    lock_path.display(),
+                    graph.lockfile.packages.len()
+                ),
+                stderr: String::new(),
+            },
+            Err(err) => CliOutcome {
+                exit_code: 1,
+                stderr: format!("failed writing {}: {err}\n", lock_path.display()),
+                ..CliOutcome::default()
+            },
+        },
+        "tree" => {
+            let mut stdout = String::new();
+            for (idx, layer) in graph.layers.iter().enumerate() {
+                let _ = writeln!(stdout, "[layer {idx}]");
+                for name in layer {
+                    if let Some(pkg) = graph.packages.get(name) {
+                        let _ = writeln!(
+                            stdout,
+                            "  {}@{} ({:?}, deps=[{}], sha256={})",
+                            pkg.name,
+                            pkg.version,
+                            pkg.link_mode,
+                            pkg.direct_deps.join(", "),
+                            &pkg.checksum[..12.min(pkg.checksum.len())],
+                        );
+                    }
+                }
+            }
+            CliOutcome {
+                exit_code: 0,
+                stdout,
+                stderr: String::new(),
+            }
+        }
+        _ => CliOutcome {
+            exit_code: 1,
+            stderr: format!("unknown action `{action}`\n"),
+            ..CliOutcome::default()
+        },
+    }
+}
+
+fn is_workspace_build(target: &Path, opts: &BuildOptions<'_>) -> bool {
+    target.is_dir()
+        && target.join("kolv.toml").is_file()
+        && opts.out_path.is_none()
+        && opts.target == "host"
+        && opts.backend != "tpde"
+        && matches!(opts.emit, "obj" | "bc")
+}
+
+pub fn run_workspace_build(target: &Path, opts: &BuildOptions<'_>) -> CliOutcome {
+    let pkg_opts = PkgBuildOptions {
+        release: opts.release,
+        emit: opts.emit.to_owned(),
+        cache_dir: opts.cache_dir.map(Path::to_path_buf),
+        out_dir: None,
+    };
+    match build_workspace(target, &pkg_opts) {
+        Ok(report) => {
+            let mut stdout = String::new();
+            let _ = writeln!(
+                stdout,
+                "built {} packages (hits={}, misses={})",
+                report.packages_built, report.cache_hits, report.cache_misses
+            );
+            for (name, mode) in &report.link_modes {
+                let _ = writeln!(stdout, "  {name}: {mode:?}");
+            }
+            for path in &report.emitted_paths {
+                let _ = writeln!(stdout, "emitted {}", path.display());
+            }
+            CliOutcome {
+                exit_code: 0,
+                stdout,
+                stderr: String::new(),
+            }
+        }
+        Err(err) => CliOutcome {
+            exit_code: 1,
+            stderr: format!("{err}\n"),
+            ..CliOutcome::default()
+        },
+    }
+}
+
+pub fn run_file_with_args(file: &Path, fn_name: Option<&str>, args: &[String]) -> CliOutcome {
+    let Ok(src) = fs::read_to_string(file) else {
+        return CliOutcome {
+            exit_code: 1,
+            stderr: format!("cannot read {}\n", file.display()),
+            ..CliOutcome::default()
+        };
+    };
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file(file.display().to_string(), src.clone());
+    let lowered = lower_source(fid, &src);
+    let types = typecheck_hir(&lowered.module, &[]);
+    let safety = check_module_safety(&lowered.module, &types);
+
+    if lowered
+        .diagnostics
+        .iter()
+        .chain(types.diagnostics.iter())
+        .chain(safety.diagnostics.iter())
+        .any(|d| d.severity == Severity::Error)
+    {
+        let mut all_diags = lowered.diagnostics;
+        all_diags.extend(types.diagnostics);
+        all_diags.extend(safety.diagnostics);
+        return CliOutcome {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: render_diagnostics(&sm, &all_diags, false),
+        };
+    }
+
+    let mir = lower_and_optimize_mir_with_summaries(&lowered.module, &[], &types, &safety, &[]);
+    let jit = match JitEngine::compile(&mir) {
+        Ok(engine) => engine,
+        Err(err) => {
+            return CliOutcome {
+                exit_code: 1,
+                stderr: format!("jit compile failed: {err}\n"),
+                ..CliOutcome::default()
+            };
+        }
+    };
+
+    jit::set_cli_args(args.to_vec());
+    jit::begin_run_capture(true);
+    let entry = fn_name.unwrap_or("main");
+    let call_res = jit.call_main(entry);
+    let mut stdout = jit::take_captured_stdout();
+    let assertion_err = jit::take_test_failure();
+    if let Some(msg) = assertion_err {
+        return CliOutcome {
+            exit_code: 1,
+            stdout,
+            stderr: format!("{msg}\n"),
+        };
+    }
+    match call_res {
+        Ok(JitResult::Unit) => CliOutcome {
+            exit_code: 0,
+            stdout,
+            stderr: String::new(),
+        },
+        Ok(JitResult::Int(code)) if fn_name.is_none() && !stdout.is_empty() => CliOutcome {
+            exit_code: i32::try_from(code).unwrap_or(1),
+            stdout,
+            stderr: String::new(),
+        },
+        Ok(val) => {
+            let _ = writeln!(stdout, "{val}");
+            CliOutcome {
+                exit_code: 0,
+                stdout,
+                stderr: String::new(),
+            }
+        }
+        Err(err) => CliOutcome {
+            exit_code: 1,
+            stdout,
+            stderr: format!("jit run failed: {err}\n"),
+        },
+    }
 }
 
 /// Collects `.kolv` source files deterministically from files or directories.
@@ -238,6 +657,10 @@ pub fn run_build_with_options(target: &Path, opts: &BuildOptions<'_>) -> CliOutc
     };
     let default_cache = root_dir.join(format!(".kolv/cache/{}/{}", opts.target, opts.backend));
     let cache = CguCache::new(opts.cache_dir.unwrap_or(&default_cache), 128 * 1024 * 1024);
+
+    if is_workspace_build(target, opts) {
+        return run_workspace_build(target, opts);
+    }
 
     let (preludes, leaves): (Vec<&PathBuf>, Vec<&PathBuf>) =
         files.iter().partition(|f| is_prelude_name(f));
@@ -712,6 +1135,7 @@ fn write_binary_output(
 }
 
 /// JIT-compiles `file` and invokes `fn_name` (defaulting to `"main"`).
+#[cfg(test)]
 pub fn run_file(file: &Path, fn_name: Option<&str>) -> CliOutcome {
     let Ok(src) = fs::read_to_string(file) else {
         return CliOutcome {

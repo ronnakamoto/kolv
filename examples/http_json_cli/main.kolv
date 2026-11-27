@@ -1,0 +1,65 @@
+# Pure-compute HTTP status and RFC 8259 JSON payload inspector CLI example.
+
+fn has_cli_flag(flag: in Str) -> Bool:
+    let n = cli_argc()
+    for i in 0..n:
+        if cli_arg_eq(i, flag):
+            return true
+    return false
+
+fn parse_http_status_line(raw: in Slice[U8]) -> Int:
+    let n = raw.len()
+    var i: Int = 0
+    while i < n:
+        if raw[i].to_int() == 32:
+            i += 1
+            if i + 3 > n:
+                return -1
+            let d0 = raw[i].to_int() - 48
+            let d1 = raw[i + 1].to_int() - 48
+            let d2 = raw[i + 2].to_int() - 48
+            if d0 < 1 or d0 > 5 or d1 < 0 or d1 > 9 or d2 < 0 or d2 > 9:
+                return -1
+            return d0 * 100 + d1 * 10 + d2
+        i += 1
+    return -1
+
+fn validate_json_root_tag(raw: in Slice[U8]) -> Int:
+    let n = raw.len()
+    var p: Int = 0
+    while p < n:
+        let b = raw[p].to_int()
+        if b != 32 and b != 9 and b != 10 and b != 13:
+            if b == 123:
+                return 1
+            if b == 91:
+                return 2
+            return 0
+        p += 1
+    return -1
+
+fn print_help() -> ():
+    println("http_json_cli 0.1.0 - HTTP status & JSON structure inspector")
+    println("USAGE: kolv run examples/http_json_cli/main.kolv -- [OPTIONS]")
+    println("OPTIONS:")
+    println("  -h, --help    Print help information and exit")
+    println("  --status      Inspect built-in HTTP 200 status sample")
+
+fn main() -> Int:
+    if has_cli_flag("--help") or has_cli_flag("-h"):
+        print_help()
+        return 0
+    let status = parse_http_status_line("HTTP/1.1 200 OK".as_bytes())
+    let kind = validate_json_root_tag("{\"service\":\"kolv\",\"ok\":true}".as_bytes())
+    if status == 200 and kind == 1:
+        println("HTTP 200 OK | valid JSON object payload")
+        return 0
+    return 1
+
+@test
+fn test_http_json_cli_helpers():
+    let status = parse_http_status_line("HTTP/1.1 200 OK".as_bytes())
+    assert_eq_int(status, 200)
+    assert_eq_int(parse_http_status_line("HTTP/1.1 404 Not Found".as_bytes()), 404)
+    assert_eq_int(validate_json_root_tag(" {\"ok\":true}".as_bytes()), 1)
+    assert_eq_int(validate_json_root_tag("[1,2,3]".as_bytes()), 2)

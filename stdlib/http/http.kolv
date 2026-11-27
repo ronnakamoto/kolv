@@ -1,0 +1,78 @@
+enum HttpMethod:
+    Get
+    Post
+    Put
+    Delete
+
+struct HttpHeader:
+    name_offset: Int
+    name_len: Int
+    value_offset: Int
+    value_len: Int
+
+struct HttpRequest:
+    method: HttpMethod
+    url: Str
+    timeout_ms: Int
+
+struct HttpResponse:
+    status: Int
+    body_offset: Int
+    body_len: Int
+
+struct HttpBodyReader:
+    pos: Int
+    total_len: Int
+    closed: Bool
+
+enum HttpError:
+    InvalidUrl
+    ConnectFailed
+    TimedOut
+    ProtocolError
+
+fn http_get_request(url: Str, timeout_ms: Int) -> HttpRequest:
+    return HttpRequest(method: Get, url: url, timeout_ms: timeout_ms)
+
+fn http_post_request(url: Str, timeout_ms: Int) -> HttpRequest:
+    return HttpRequest(method: Post, url: url, timeout_ms: timeout_ms)
+
+fn http_is_success(status: Int) -> Bool:
+    return status >= 200 and status < 300
+
+fn http_parse_status_code(raw: in Slice[U8]) -> Int:
+    let n = raw.len()
+    var i: Int = 0
+    while i < n:
+        if raw[i].to_int() == 32:
+            i += 1
+            if i + 3 > n:
+                return -1
+            let d0 = raw[i].to_int() - 48
+            let d1 = raw[i + 1].to_int() - 48
+            let d2 = raw[i + 2].to_int() - 48
+            if d0 < 1 or d0 > 5 or d1 < 0 or d1 > 9 or d2 < 0 or d2 > 9:
+                return -1
+            return d0 * 100 + d1 * 10 + d2
+        i += 1
+    return -1
+
+fn http_find_body_offset(raw: in Slice[U8]) -> Int:
+    let n = raw.len()
+    if n < 4:
+        return -1
+    var i: Int = 0
+    while i + 3 < n:
+        if raw[i].to_int() == 13 and raw[i + 1].to_int() == 10 and raw[i + 2].to_int() == 13 and raw[i + 3].to_int() == 10:
+            return i + 4
+        i += 1
+    return -1
+
+@test
+fn test_http_response_parsing():
+    let raw = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".as_bytes()
+    let code = http_parse_status_code(raw)
+    assert_eq_int(code, 200)
+    assert_true(http_is_success(code))
+    let off = http_find_body_offset(raw)
+    assert_eq_int(off, 38)

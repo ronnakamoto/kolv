@@ -185,6 +185,13 @@ pub enum RuntimeSym {
     KolvCapsuleRawLock,
     KolvCapsuleRawUnlock,
     KolvCapsuleRawFree,
+    KolvAllocCount,
+    KolvResetAllocCount,
+    KolvAssertEqInt,
+    KolvAssertTrue,
+    KolvPrintln,
+    KolvCliArgc,
+    KolvCliArgEq,
 }
 
 impl RuntimeSym {
@@ -206,6 +213,13 @@ impl RuntimeSym {
             Self::KolvCapsuleRawLock => "kolv_capsule_raw_lock",
             Self::KolvCapsuleRawUnlock => "kolv_capsule_raw_unlock",
             Self::KolvCapsuleRawFree => "kolv_capsule_raw_free",
+            Self::KolvAllocCount => "kolv_alloc_count",
+            Self::KolvResetAllocCount => "kolv_reset_alloc_count",
+            Self::KolvAssertEqInt => "kolv_rt_assert_eq_int",
+            Self::KolvAssertTrue => "kolv_rt_assert_true",
+            Self::KolvPrintln => "kolv_rt_println",
+            Self::KolvCliArgc => "kolv_rt_cli_argc",
+            Self::KolvCliArgEq => "kolv_rt_cli_arg_eq",
         }
     }
 
@@ -236,7 +250,11 @@ impl RuntimeSym {
                     AbiParam::new(ptr_ty),
                 ]);
             }
-            Self::KolvRcIncLocal | Self::KolvRcIncAtomic | Self::KolvCapsuleRawUnlock => {
+            Self::KolvRcIncLocal
+            | Self::KolvRcIncAtomic
+            | Self::KolvCapsuleRawUnlock
+            | Self::KolvAssertTrue
+            | Self::KolvPrintln => {
                 sig.params.push(AbiParam::new(ptr_ty));
             }
             Self::KolvRcDecLocal | Self::KolvRcDecAtomic | Self::KolvHandlerPop => {
@@ -263,6 +281,19 @@ impl RuntimeSym {
                     AbiParam::new(ptr_ty),
                     AbiParam::new(ptr_ty),
                 ]);
+                sig.returns.push(AbiParam::new(ptr_ty));
+            }
+            Self::KolvAllocCount | Self::KolvCliArgc => {
+                sig.returns.push(AbiParam::new(ptr_ty));
+            }
+            Self::KolvResetAllocCount => {}
+            Self::KolvAssertEqInt => {
+                sig.params
+                    .extend([AbiParam::new(ptr_ty), AbiParam::new(ptr_ty)]);
+            }
+            Self::KolvCliArgEq => {
+                sig.params
+                    .extend([AbiParam::new(ptr_ty), AbiParam::new(ptr_ty)]);
                 sig.returns.push(AbiParam::new(ptr_ty));
             }
         }

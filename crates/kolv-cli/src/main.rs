@@ -61,8 +61,17 @@ fn cli() -> Command {
                     Arg::new("file")
                         .required(true)
                         .value_parser(clap::value_parser!(PathBuf)),
+                )
+                .arg(
+                    Arg::new("args")
+                        .num_args(0..)
+                        .trailing_var_arg(true)
+                        .allow_hyphen_values(true),
                 ),
         )
+        .subcommand(runner::new_subcommand())
+        .subcommand(runner::add_subcommand())
+        .subcommand(runner::pkg_subcommand())
         .subcommand(Command::new("repl").about("Launch the interactive Kolv JIT REPL"))
         .subcommand(
             Command::new("lsp").about("Start the Kolv Language Server over stdio (JSON-RPC)"),
@@ -77,14 +86,7 @@ fn cli() -> Command {
                         .value_parser(clap::value_parser!(PathBuf)),
                 ),
         )
-        .subcommand(
-            Command::new("test").about("Check `.kolv` test suites").arg(
-                Arg::new("paths")
-                    .num_args(1..)
-                    .required(true)
-                    .value_parser(clap::value_parser!(PathBuf)),
-            ),
-        )
+        .subcommand(runner::test_subcommand())
 }
 
 fn build_subcommand() -> Command {
@@ -157,7 +159,7 @@ fn main() -> ExitCode {
                 .map_or_else(Vec::new, |vals| vals.cloned().collect());
             runner::run_fmt(&paths, m.get_flag("check"))
         }
-        Some(("check" | "test", m)) => {
+        Some(("check", m)) => {
             let paths: Vec<PathBuf> = m
                 .get_many::<PathBuf>("paths")
                 .map_or_else(Vec::new, |vals| vals.cloned().collect());
@@ -170,6 +172,10 @@ fn main() -> ExitCode {
                     .unwrap_or(false),
             )
         }
+        Some(("test", m)) => runner::run_test_matches(m),
+        Some(("new", m)) => runner::run_new_matches(m),
+        Some(("add", m)) => runner::run_add_matches(m),
+        Some(("pkg", m)) => runner::run_pkg_matches(m),
         Some(("explain", m)) => {
             let file = m
                 .get_one::<PathBuf>("file")
@@ -195,13 +201,7 @@ fn main() -> ExitCode {
             };
             runner::run_build_with_options(path, &opts)
         }
-        Some(("run", m)) => {
-            let file = m
-                .get_one::<PathBuf>("file")
-                .map_or_else(|| std::path::Path::new(""), PathBuf::as_path);
-            let fn_name = m.get_one::<String>("fn").map(String::as_str);
-            runner::run_file(file, fn_name)
-        }
+        Some(("run", m)) => runner::run_file_matches(m),
         Some(("repl", _)) => repl::run_repl_stdio(),
         Some(("lsp", _)) => run_lsp_stdio(),
         Some(("clean", m)) => {

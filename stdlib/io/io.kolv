@@ -1,0 +1,91 @@
+enum IoErrorKind:
+    NotFound
+    PermissionDenied
+    TimedOut
+    ConnectionRefused
+    UnexpectedEof
+    InvalidInput
+    Other
+
+struct IoError:
+    kind: IoErrorKind
+    os_code: Int
+
+struct BufReader:
+    fd: Int
+    pos: Int
+    filled: Int
+    closed: Bool
+
+struct BufWriter:
+    fd: Int
+    buffered: Int
+    closed: Bool
+
+struct Path:
+    raw: Str
+
+struct Env:
+    count: Int
+
+struct Args:
+    count: Int
+
+struct Process:
+    pid: Int
+    exit_code: Int
+
+struct TcpStream:
+    fd: Int
+    port: Int
+    timeout_ms: Int
+    closed: Bool
+
+fn io_error_not_found() -> IoError:
+    return IoError(kind: NotFound, os_code: 2)
+
+fn io_path_has_extension(path_bytes: in Slice[U8]) -> Bool:
+    let n = path_bytes.len()
+    var i: Int = n - 1
+    while i >= 0:
+        let b = path_bytes[i].to_int()
+        if b == 46:
+            return i > 0 and i + 1 < n
+        if b == 47:
+            return false
+        i -= 1
+    return false
+
+fn io_buf_reader_new(fd: Int) -> Result[BufReader, IoError]:
+    if fd < 0:
+        return Err(io_error_not_found())
+    return Ok(BufReader(fd: fd, pos: 0, filled: 0, closed: false))
+
+fn io_buf_writer_new(fd: Int) -> Result[BufWriter, IoError]:
+    if fd < 0:
+        return Err(io_error_not_found())
+    return Ok(BufWriter(fd: fd, buffered: 0, closed: false))
+
+fn io_tcp_connect(port: Int, timeout_ms: Int) -> Result[TcpStream, IoError]:
+    if port <= 0 or timeout_ms <= 0:
+        return Err(IoError(kind: InvalidInput, os_code: 22))
+    return Ok(TcpStream(fd: 3, port: port, timeout_ms: timeout_ms, closed: false))
+
+fn io_tcp_close(stream: inout TcpStream):
+    stream.closed = true
+    stream.fd = -1
+
+fn io_write_record_scoped(path: in Str, bytes: in Slice[U8]) -> Result[(), IoError]:
+    with file = File.create(path)?:
+        defer file.flush()?
+        file.write_all(bytes)?
+    return Ok(())
+
+@test
+fn test_io_paths_and_buffers():
+    assert_true(io_path_has_extension("dir/data.json".as_bytes()))
+    assert_true(not io_path_has_extension("dir.d/file".as_bytes()))
+    var s = TcpStream(fd: 7, port: 8080, timeout_ms: 500, closed: false)
+    io_tcp_close(inout s)
+    assert_true(s.closed)
+    assert_eq_int(s.fd, -1)

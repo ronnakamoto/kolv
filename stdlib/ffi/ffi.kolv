@@ -1,0 +1,43 @@
+struct RawPtr:
+    addr: Int
+
+struct CStrView:
+    ptr: Int
+    len: Int
+
+struct ExternBuffer:
+    ptr: Int
+    len: Int
+    elem_stride: Int
+    owned: Bool
+
+trait ExternDrop:
+    fn extern_drop(inout self) -> Int
+
+fn cstr_len_slice(bytes: in Slice[U8]) -> Int:
+    let n = bytes.len()
+    for i in 0..n:
+        if bytes[i].to_int() == 0:
+            return i
+    return n
+
+fn slice_from_raw_meta(ptr: Int, len: Int, elem_stride: Int) -> ExternBuffer:
+    return ExternBuffer(ptr: ptr, len: len, elem_stride: elem_stride, owned: false)
+
+fn extern_release_handle(buf: inout ExternBuffer) -> Int:
+    let was_owned = buf.owned
+    buf.ptr = 0
+    buf.len = 0
+    buf.owned = false
+    if was_owned:
+        return 1
+    return 0
+
+@test
+fn test_ffi_cstr_and_buffer():
+    let cstr = "kolv_ffi\0tail".as_bytes()
+    assert_eq_int(cstr_len_slice(cstr), 8)
+    var eb = slice_from_raw_meta(4096, 16, 8)
+    assert_eq_int(eb.len, 16)
+    assert_eq_int(extern_release_handle(inout eb), 0)
+    assert_eq_int(eb.ptr, 0)

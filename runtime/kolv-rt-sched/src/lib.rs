@@ -2,6 +2,7 @@
 
 pub mod capsule;
 pub mod handler;
+pub mod http_client;
 pub mod pool;
 
 pub use capsule::{
@@ -12,6 +13,7 @@ pub use handler::{
     HandlerFrame, HandlerGuard, active_handler_depth, kolv_handler_lookup, kolv_handler_pop,
     kolv_handler_push,
 };
+pub use http_client::{HttpError, HttpRequest, HttpResponse, active_http_sockets, http_execute};
 pub use pool::{BoundedChannel, JoinHandle, ScopeHandle, parallel_scope};
 
 #[cfg(test)]

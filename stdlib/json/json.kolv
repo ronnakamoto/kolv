@@ -1,0 +1,256 @@
+# Pure-compute zero-copy RFC 8259 streaming JSON validator and structural parser.
+
+enum JsonErrorKind:
+    UnexpectedEof
+    InvalidNumber
+    InvalidString
+    InvalidEscape
+    TrailingToken
+    DepthLimit
+    InvalidSyntax
+
+struct JsonError:
+    kind: JsonErrorKind
+    offset: Int
+
+enum JsonValue:
+    JsonNull
+    JsonBool(Bool)
+    JsonNumber(Int, Int)
+    JsonStr(Int, Int)
+    JsonArray(Int, Int)
+    JsonObject(Int, Int)
+
+fn json_is_ws(b: Int) -> Bool:
+    return b == 32 or b == 9 or b == 10 or b == 13
+
+fn json_is_digit(b: Int) -> Bool:
+    return b >= 48 and b <= 57
+
+fn json_is_hex(b: Int) -> Bool:
+    if b >= 48 and b <= 57:
+        return true
+    if b >= 97 and b <= 102:
+        return true
+    return b >= 65 and b <= 70
+
+fn json_skip_ws(bytes: in Slice[U8], start: Int, n: Int) -> Int:
+    var p: Int = start
+    while p < n:
+        if not json_is_ws(bytes[p].to_int()):
+            return p
+        p += 1
+    return p
+
+fn json_scan_string(bytes: in Slice[U8], start: Int, n: Int) -> Int:
+    var p: Int = start + 1
+    while p < n:
+        let b = bytes[p].to_int()
+        if b == 34:
+            return p + 1
+        if b < 32:
+            return -2
+        if b == 92:
+            p += 1
+            if p >= n:
+                return -3
+            let esc_ch = bytes[p].to_int()
+            p += 1
+            if esc_ch == 117:
+                if p + 4 > n:
+                    return -4
+                for i in 0..4:
+                    if not json_is_hex(bytes[p + i].to_int()):
+                        return -4
+                p += 4
+            elif esc_ch == 34 or esc_ch == 92 or esc_ch == 47 or esc_ch == 98 or esc_ch == 102 or esc_ch == 110 or esc_ch == 114 or esc_ch == 116:
+                p = p
+            else:
+                return -3
+        else:
+            p += 1
+    return -1
+
+fn json_scan_number(bytes: in Slice[U8], start: Int, n: Int) -> Int:
+    var p: Int = start
+    if p < n:
+        if bytes[p].to_int() == 45:
+            p += 1
+    if p >= n:
+        return -5
+    let first = bytes[p].to_int()
+    if not json_is_digit(first):
+        return -5
+    if first == 48:
+        p += 1
+        if p < n:
+            if json_is_digit(bytes[p].to_int()):
+                return -5
+    else:
+        p += 1
+        while p < n:
+            if not json_is_digit(bytes[p].to_int()):
+                break
+            p += 1
+    if p < n:
+        if bytes[p].to_int() == 46:
+            p += 1
+            if p >= n:
+                return -5
+            if not json_is_digit(bytes[p].to_int()):
+                return -5
+            p += 1
+            while p < n:
+                if not json_is_digit(bytes[p].to_int()):
+                    break
+                p += 1
+    if p < n:
+        let e = bytes[p].to_int()
+        if e == 101 or e == 69:
+            p += 1
+            if p < n:
+                let s = bytes[p].to_int()
+                if s == 43 or s == 45:
+                    p += 1
+            if p >= n:
+                return -5
+            if not json_is_digit(bytes[p].to_int()):
+                return -5
+            p += 1
+            while p < n:
+                if not json_is_digit(bytes[p].to_int()):
+                    break
+                p += 1
+    return p
+
+fn json_match_literal(bytes: in Slice[U8], start: Int, n: Int, kind: Int) -> Int:
+    if kind == 1:
+        if start + 4 > n:
+            return -1
+        if bytes[start + 1].to_int() == 114 and bytes[start + 2].to_int() == 117 and bytes[start + 3].to_int() == 101:
+            return start + 4
+        return -7
+    if kind == 2:
+        if start + 5 > n:
+            return -1
+        if bytes[start + 1].to_int() == 97 and bytes[start + 2].to_int() == 108 and bytes[start + 3].to_int() == 115 and bytes[start + 4].to_int() == 101:
+            return start + 5
+        return -7
+    if start + 4 > n:
+        return -1
+    if bytes[start + 1].to_int() == 117 and bytes[start + 2].to_int() == 108 and bytes[start + 3].to_int() == 108:
+        return start + 4
+    return -7
+
+fn json_parse_value_end(bytes: in Slice[U8], start: Int, n: Int, depth: Int) -> Int:
+    if depth >= 64:
+        return -6
+    var p: Int = json_skip_ws(bytes, start, n)
+    if p >= n:
+        return -1
+    let b = bytes[p].to_int()
+    if b == 34:
+        return json_scan_string(bytes, p, n)
+    if b == 123:
+        p = json_skip_ws(bytes, p + 1, n)
+        if p >= n:
+            return -1
+        if bytes[p].to_int() == 125:
+            return p + 1
+        while true:
+            if bytes[p].to_int() != 34:
+                return -7
+            p = json_scan_string(bytes, p, n)
+            if p < 0:
+                return p
+            p = json_skip_ws(bytes, p, n)
+            if p >= n:
+                return -1
+            if bytes[p].to_int() != 58:
+                return -7
+            p = json_parse_value_end(bytes, p + 1, n, depth + 1)
+            if p < 0:
+                return p
+            p = json_skip_ws(bytes, p, n)
+            if p >= n:
+                return -1
+            let sep = bytes[p].to_int()
+            if sep == 125:
+                return p + 1
+            if sep != 44:
+                return -7
+            p = json_skip_ws(bytes, p + 1, n)
+            if p >= n:
+                return -1
+    if b == 91:
+        p = json_skip_ws(bytes, p + 1, n)
+        if p >= n:
+            return -1
+        if bytes[p].to_int() == 93:
+            return p + 1
+        while true:
+            p = json_parse_value_end(bytes, p, n, depth + 1)
+            if p < 0:
+                return p
+            p = json_skip_ws(bytes, p, n)
+            if p >= n:
+                return -1
+            let sep = bytes[p].to_int()
+            if sep == 93:
+                return p + 1
+            if sep != 44:
+                return -7
+            p = p + 1
+    if b == 116:
+        return json_match_literal(bytes, p, n, 1)
+    if b == 102:
+        return json_match_literal(bytes, p, n, 2)
+    if b == 110:
+        return json_match_literal(bytes, p, n, 3)
+    if b == 45 or json_is_digit(b):
+        return json_scan_number(bytes, p, n)
+    return -7
+
+fn parse_slice(bytes: in Slice[U8]) -> Int:
+    let n = bytes.len()
+    let end_pos = json_parse_value_end(bytes, 0, n, 0)
+    if end_pos < 0:
+        return end_pos
+    let rem = json_skip_ws(bytes, end_pos, n)
+    if rem != n:
+        return -8
+    return 0
+
+fn json_validate_slice(bytes: in Slice[U8]) -> Int:
+    return parse_slice(bytes)
+
+fn json_parse_root_tag(bytes: in Slice[U8]) -> JsonValue:
+    let n = bytes.len()
+    let p = json_skip_ws(bytes, 0, n)
+    if p >= n:
+        return JsonNull
+    let b = bytes[p].to_int()
+    if b == 123:
+        return JsonObject(p, n)
+    if b == 91:
+        return JsonArray(p, n)
+    if b == 34:
+        return JsonStr(p, n)
+    if b == 116:
+        return JsonBool(true)
+    if b == 102:
+        return JsonBool(false)
+    if b == 110:
+        return JsonNull
+    return JsonNumber(p, n)
+
+@test
+fn test_json_rfc8259_zero_alloc():
+    reset_alloc_count()
+    let ok1 = "{\"id\":123,\"ok\":true,\"arr\":[1,-2.5e+1,\"\\u0041\"]}".as_bytes()
+    assert_eq_int(json_validate_slice(ok1), 0)
+    let bad1 = "{\"a\":01}".as_bytes()
+    assert_true(json_validate_slice(bad1) < 0)
+    let bad2 = "[1,2,]".as_bytes()
+    assert_true(json_validate_slice(bad2) < 0)
+    assert_eq_int(alloc_count(), 0)

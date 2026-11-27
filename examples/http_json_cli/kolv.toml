@@ -1,0 +1,9 @@
+[package]
+name = "http_json_cli"
+version = "0.1.0"
+edition = "2026"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "http_json_cli"
+path = "main.kolv"

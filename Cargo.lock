@@ -749,6 +749,7 @@ dependencies = [
  "kolv-ksum",
  "kolv-lsp",
  "kolv-mir",
+ "kolv-pkg",
  "kolv-span",
  "kolv-syntax",
  "kolv-types",
@@ -908,6 +909,28 @@ dependencies = [
  "kolv-types",
  "rustc-hash",
  "serde",
+]
+
+[[package]]
+name = "kolv-pkg"
+version = "0.1.0"
+dependencies = [
+ "kolv-cap",
+ "kolv-codegen-cranelift",
+ "kolv-codegen-llvm",
+ "kolv-diag",
+ "kolv-hir",
+ "kolv-ksum",
+ "kolv-mir",
+ "kolv-rt-core",
+ "kolv-rt-sched",
+ "kolv-span",
+ "kolv-syntax",
+ "kolv-types",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

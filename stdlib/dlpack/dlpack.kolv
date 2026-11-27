@@ -1,0 +1,111 @@
+# DLPack C-ABI (`dlpack/dlpack.h` v1.0).
+
+struct DLDevice:
+    device_type: Int
+    device_id: Int
+
+struct DLDataType:
+    code: Int
+    bits: Int
+    lanes: Int
+
+struct DLTensor:
+    data_ptr: Int
+    device_type: Int
+    device_id: Int
+    ndim: Int
+    dtype_code: Int
+    dtype_bits: Int
+    dtype_lanes: Int
+    shape_ptr: Int
+    strides_ptr: Int
+    byte_offset: Int
+
+struct DLManagedTensor:
+    tensor_data_ptr: Int
+    manager_ctx: Int
+    deleter_fn: Int
+
+struct DLPackVersion:
+    major: Int
+    minor: Int
+
+struct DLManagedTensorVersioned:
+    version_major: Int
+    version_minor: Int
+    manager_ctx: Int
+    deleter_fn: Int
+    flags: Int
+    tensor_data_ptr: Int
+
+fn dlpack_device_sizeof() -> Int:
+    return 8
+
+fn dlpack_device_offset_device_id() -> Int:
+    return 4
+
+fn dlpack_dtype_sizeof() -> Int:
+    return 4
+
+fn dlpack_dtype_offset_bits() -> Int:
+    return 1
+
+fn dlpack_dtype_offset_lanes() -> Int:
+    return 2
+
+fn dlpack_tensor_sizeof() -> Int:
+    return 48
+
+fn dlpack_tensor_offset_device() -> Int:
+    return 8
+
+fn dlpack_tensor_offset_ndim() -> Int:
+    return 16
+
+fn dlpack_tensor_offset_dtype() -> Int:
+    return 20
+
+fn dlpack_tensor_offset_shape() -> Int:
+    return 24
+
+fn dlpack_tensor_offset_strides() -> Int:
+    return 32
+
+fn dlpack_tensor_offset_byte_offset() -> Int:
+    return 40
+
+fn dlpack_managed_tensor_sizeof() -> Int:
+    return 64
+
+fn dlpack_managed_tensor_offset_manager_ctx() -> Int:
+    return 48
+
+fn dlpack_managed_tensor_offset_deleter() -> Int:
+    return 56
+
+fn dlpack_version_sizeof() -> Int:
+    return 8
+
+fn dlpack_managed_tensor_versioned_sizeof() -> Int:
+    return 80
+
+fn dlpack_managed_tensor_versioned_offset_manager_ctx() -> Int:
+    return 8
+
+fn dlpack_managed_tensor_versioned_offset_deleter() -> Int:
+    return 16
+
+fn dlpack_managed_tensor_versioned_offset_flags() -> Int:
+    return 24
+
+fn dlpack_managed_tensor_versioned_offset_dl_tensor() -> Int:
+    return 32
+
+@test
+fn test_dlpack_abi_sizes():
+    assert_eq_int(dlpack_device_sizeof(), 8)
+    assert_eq_int(dlpack_dtype_sizeof(), 4)
+    assert_eq_int(dlpack_tensor_sizeof(), 48)
+    assert_eq_int(dlpack_managed_tensor_sizeof(), 64)
+    assert_eq_int(dlpack_version_sizeof(), 8)
+    assert_eq_int(dlpack_managed_tensor_versioned_sizeof(), 80)

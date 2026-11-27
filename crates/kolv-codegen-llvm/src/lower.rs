@@ -40,6 +40,13 @@ enum RuntimeSym {
     KolvHandlerPop,
     LlvmTrap,
     LlvmSqrtF64,
+    KolvAllocCount,
+    KolvResetAllocCount,
+    KolvAssertEqInt,
+    KolvAssertTrue,
+    KolvPrintln,
+    KolvCliArgc,
+    KolvCliArgEq,
 }
 
 impl RuntimeSym {
@@ -62,6 +69,13 @@ impl RuntimeSym {
             Self::LlvmSqrtF64 => {
                 "declare double @llvm.sqrt.f64(double) nounwind speculatable willreturn"
             }
+            Self::KolvAllocCount => "declare i64 @kolv_alloc_count()",
+            Self::KolvResetAllocCount => "declare void @kolv_reset_alloc_count()",
+            Self::KolvAssertEqInt => "declare void @kolv_rt_assert_eq_int(i64, i64)",
+            Self::KolvAssertTrue => "declare void @kolv_rt_assert_true(i64)",
+            Self::KolvPrintln => "declare void @kolv_rt_println(ptr)",
+            Self::KolvCliArgc => "declare i64 @kolv_rt_cli_argc()",
+            Self::KolvCliArgEq => "declare i64 @kolv_rt_cli_arg_eq(i64, ptr)",
         }
     }
 }
@@ -94,6 +108,8 @@ pub fn emit_llvm_ir(
     }
     header.push('\n');
 
+    emit_str_globals(&mut header, &mir.strings);
+
     let mut ordered: Vec<_> = used_syms.into_iter().collect();
     ordered.sort_by_key(|s| s.declaration());
     for sym in ordered {
@@ -109,6 +125,26 @@ pub fn emit_llvm_ir(
         );
     }
     Ok(header)
+}
+
+fn emit_str_globals(out: &mut String, strings: &[String]) {
+    for (idx, s) in strings.iter().enumerate() {
+        let bytes = s.as_bytes();
+        let len = bytes.len();
+        let total_arr = len + 1;
+        let mut hex = String::with_capacity(total_arr * 3);
+        for &b in bytes {
+            let _ = write!(hex, "\\{b:02X}");
+        }
+        hex.push_str("\\00");
+        let _ = writeln!(
+            out,
+            "@.str.{idx} = private unnamed_addr constant {{ i64, i64, i64, [{total_arr} x i8] }} {{ i64 {IMMORTAL_HEADER_BITS}, i64 {len}, i64 {len}, [{total_arr} x i8] c\"{hex}\" }}, align 8"
+        );
+    }
+    if !strings.is_empty() {
+        out.push('\n');
+    }
 }
 
 fn emit_fn(
@@ -200,6 +236,14 @@ impl<'a> FnEmitter<'a> {
         let id = self.lbl_seq;
         self.lbl_seq += 1;
         format!("{prefix}_{id}")
+    }
+
+    fn emit_str_const_ptr(&self, idx: u32) -> String {
+        if (idx as usize) < self.mir.strings.len() {
+            format!("@.str.{idx}")
+        } else {
+            "null".to_owned()
+        }
     }
 
     fn val(&self, id: ValueId) -> Result<(String, LlvmTy), LlvmCodegenError> {
@@ -317,7 +361,7 @@ impl<'a> FnEmitter<'a> {
                 (format!("0x{bits:016X}"), LlvmTy::F64)
             }),
             InstKind::ConstBool(b) => Some((i64::from(*b).to_string(), LlvmTy::I64)),
-            InstKind::ConstStr => Some(("null".to_owned(), LlvmTy::Ptr)),
+            InstKind::ConstStr(idx) => Some((self.emit_str_const_ptr(*idx), LlvmTy::Ptr)),
             InstKind::ConstUnit | InstKind::MakeClosure { .. } => {
                 Some(("0".to_owned(), LlvmTy::I64))
             }
@@ -917,7 +961,8 @@ impl<'a> FnEmitter<'a> {
         let (dv, dt) = self.val(dest_id)?;
         let dest = self.coerce(dv, dt, LlvmTy::Ptr);
         let val_ty = self.f.value_ty(val_id);
-        if let Some(sname) = ty_head_name(val_ty)
+        if field_offset == 0
+            && let Some(sname) = ty_head_name(val_ty)
             && self.layouts.is_struct_ty(val_ty)
         {
             let vp = self.coerce(v, vt, LlvmTy::Ptr);
@@ -1334,6 +1379,14 @@ impl<'a> FnEmitter<'a> {
             return Ok(IntrinsicResult::Value(len, LlvmTy::I64));
         }
 
+        if callee == "method::as_bytes"
+            && let Some((_, recv)) = args.first()
+        {
+            let (rv, rt) = self.val(*recv)?;
+            let ptr = self.coerce(rv, rt, LlvmTy::Ptr);
+            return Ok(IntrinsicResult::Value(ptr, LlvmTy::Ptr));
+        }
+
         if matches!(callee, "sqrt" | "method::sqrt")
             && let Some((_, arg)) = args.first()
         {
@@ -1395,7 +1448,82 @@ impl<'a> FnEmitter<'a> {
             return Ok(IntrinsicResult::Void);
         }
 
-        Ok(IntrinsicResult::NotIntrinsic)
+        self.emit_runtime_hook_intrinsic(callee, args)
+    }
+
+    fn emit_runtime_hook_intrinsic(
+        &mut self,
+        callee: &str,
+        args: &[(kolv_mir::ParamOwnership, ValueId)],
+    ) -> Result<IntrinsicResult, LlvmCodegenError> {
+        match callee {
+            "alloc_count" => {
+                self.used_syms.insert(RuntimeSym::KolvAllocCount);
+                let dst = self.fresh_tmp();
+                let _ = writeln!(self.out, "  {dst} = call i64 @kolv_alloc_count()");
+                Ok(IntrinsicResult::Value(dst, LlvmTy::I64))
+            }
+            "reset_alloc_count" => {
+                self.used_syms.insert(RuntimeSym::KolvResetAllocCount);
+                let _ = writeln!(self.out, "  call void @kolv_reset_alloc_count()");
+                Ok(IntrinsicResult::Void)
+            }
+            "assert_eq_int" => {
+                if let (Some((_, a_id)), Some((_, e_id))) = (args.first(), args.get(1)) {
+                    let (av, at) = self.val(*a_id)?;
+                    let (ev, et) = self.val(*e_id)?;
+                    let ai = self.coerce(av, at, LlvmTy::I64);
+                    let ei = self.coerce(ev, et, LlvmTy::I64);
+                    self.used_syms.insert(RuntimeSym::KolvAssertEqInt);
+                    let _ = writeln!(
+                        self.out,
+                        "  call void @kolv_rt_assert_eq_int(i64 {ai}, i64 {ei})"
+                    );
+                }
+                Ok(IntrinsicResult::Void)
+            }
+            "assert_true" => {
+                if let Some((_, c_id)) = args.first() {
+                    let (cv, ct) = self.val(*c_id)?;
+                    let ci = self.coerce(cv, ct, LlvmTy::I64);
+                    self.used_syms.insert(RuntimeSym::KolvAssertTrue);
+                    let _ = writeln!(self.out, "  call void @kolv_rt_assert_true(i64 {ci})");
+                }
+                Ok(IntrinsicResult::Void)
+            }
+            "println" => {
+                if let Some((_, m_id)) = args.first() {
+                    let (mv, mt) = self.val(*m_id)?;
+                    let mp = self.coerce(mv, mt, LlvmTy::Ptr);
+                    self.used_syms.insert(RuntimeSym::KolvPrintln);
+                    let _ = writeln!(self.out, "  call void @kolv_rt_println(ptr {mp})");
+                }
+                Ok(IntrinsicResult::Void)
+            }
+            "cli_argc" => {
+                self.used_syms.insert(RuntimeSym::KolvCliArgc);
+                let dst = self.fresh_tmp();
+                let _ = writeln!(self.out, "  {dst} = call i64 @kolv_rt_cli_argc()");
+                Ok(IntrinsicResult::Value(dst, LlvmTy::I64))
+            }
+            "cli_arg_eq" => {
+                if let (Some((_, i_id)), Some((_, s_id))) = (args.first(), args.get(1)) {
+                    let (iv, it) = self.val(*i_id)?;
+                    let (sv, st) = self.val(*s_id)?;
+                    let ii = self.coerce(iv, it, LlvmTy::I64);
+                    let sp = self.coerce(sv, st, LlvmTy::Ptr);
+                    self.used_syms.insert(RuntimeSym::KolvCliArgEq);
+                    let dst = self.fresh_tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {dst} = call i64 @kolv_rt_cli_arg_eq(i64 {ii}, ptr {sp})"
+                    );
+                    return Ok(IntrinsicResult::Value(dst, LlvmTy::I64));
+                }
+                Ok(IntrinsicResult::Value("0".to_owned(), LlvmTy::I64))
+            }
+            _ => Ok(IntrinsicResult::NotIntrinsic),
+        }
     }
 
     fn emit_call_dyn(

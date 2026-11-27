@@ -1,11 +1,13 @@
 //! Cranelift JIT compilation and typed native execution for `kolv run`, REPL, and tests.
 
+use std::cell::RefCell;
 use std::fmt;
+use std::fmt::Write as _;
 
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, default_libcall_names};
 use kolv_mir::MirModule;
-use kolv_rt_core::mem::{kolv_alloc, kolv_free};
+use kolv_rt_core::mem::{kolv_alloc, kolv_alloc_count, kolv_free, kolv_reset_alloc_count};
 use kolv_rt_core::{
     kolv_cow_alloc, kolv_cow_detach_if_shared, kolv_cow_free, kolv_rc_dec_atomic,
     kolv_rc_dec_local, kolv_rc_inc_atomic, kolv_rc_inc_local,
@@ -121,6 +123,41 @@ impl JitEngine {
         Ok(unsafe { func(a0, a1) })
     }
 
+    /// Invokes a 1-arg `(in Slice[U8]) -> Int` JIT function over a zero-copy foreign buffer view
+    /// and returns `(result, alloc_count)`.
+    pub fn call_slice_i64_with_allocs(
+        &self,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<(i64, usize), CodegenError> {
+        let mut owned = bytes.to_vec();
+        let data_ptr = if owned.is_empty() {
+            core::ptr::null_mut()
+        } else {
+            owned.as_mut_ptr()
+        };
+        let buf = kolv_rt_core::foreign::kolv_foreign_buf_new(
+            data_ptr,
+            owned.len(),
+            None,
+            core::ptr::null_mut(),
+        );
+        if buf.is_null() {
+            return Err(CodegenError::Lower(
+                "kolv_foreign_buf_new returned null".to_owned(),
+            ));
+        }
+        kolv_rt_core::mem::kolv_reset_alloc_count();
+        #[allow(clippy::cast_possible_wrap)]
+        let arg = buf as usize as i64;
+        let res = self.call_i64_1(name, arg);
+        let allocs = kolv_rt_core::mem::kolv_alloc_count();
+        // SAFETY: `buf` was allocated by `kolv_foreign_buf_new` above and is released once after call returns.
+        unsafe { kolv_rt_core::foreign::kolv_foreign_buf_release(buf) };
+        drop(owned);
+        res.map(|v| (v, allocs))
+    }
+
     pub fn call_f64_0(&self, name: &str) -> Result<f64, CodegenError> {
         self.expect_arity(name, 0)?;
         let ptr = self.fn_ptr(name)?;
@@ -217,5 +254,133 @@ fn register_runtime_symbols(builder: &mut JITBuilder) {
             kolv_capsule_raw_unlock as *const u8,
         ),
         ("kolv_capsule_raw_free", kolv_capsule_raw_free as *const u8),
+        ("kolv_alloc_count", kolv_alloc_count as *const u8),
+        (
+            "kolv_reset_alloc_count",
+            kolv_reset_alloc_count as *const u8,
+        ),
+        ("kolv_rt_assert_eq_int", kolv_rt_assert_eq_int as *const u8),
+        ("kolv_rt_assert_true", kolv_rt_assert_true as *const u8),
+        ("kolv_rt_println", kolv_rt_println as *const u8),
+        ("kolv_rt_cli_argc", kolv_rt_cli_argc as *const u8),
+        ("kolv_rt_cli_arg_eq", kolv_rt_cli_arg_eq as *const u8),
     ]);
+}
+
+#[derive(Default)]
+struct JitRunContext {
+    cli_args: Vec<String>,
+    stdout_buf: String,
+    capture_stdout: bool,
+    test_failure: Option<String>,
+}
+
+thread_local! {
+    static JIT_RUN_CTX: RefCell<JitRunContext> = RefCell::new(JitRunContext::default());
+}
+
+/// Sets CLI arguments visible to `cli_argc()` and `cli_arg_eq()` on the current thread.
+pub fn set_cli_args(args: Vec<String>) {
+    JIT_RUN_CTX.with(|ctx| {
+        ctx.borrow_mut().cli_args = args;
+    });
+}
+
+/// Resets thread-local stdout capture and failure status before executing a JIT function/test.
+pub fn begin_run_capture(capture_stdout: bool) {
+    JIT_RUN_CTX.with(|ctx| {
+        let mut guard = ctx.borrow_mut();
+        guard.stdout_buf.clear();
+        guard.capture_stdout = capture_stdout;
+        guard.test_failure = None;
+    });
+}
+
+/// Drains captured stdout lines emitted via `println(...)` on the current thread.
+pub fn take_captured_stdout() -> String {
+    JIT_RUN_CTX.with(|ctx| std::mem::take(&mut ctx.borrow_mut().stdout_buf))
+}
+
+/// Drains the first recorded `assert_*` failure message on the current thread, if any.
+pub fn take_test_failure() -> Option<String> {
+    JIT_RUN_CTX.with(|ctx| ctx.borrow_mut().test_failure.take())
+}
+
+fn read_kolv_str(ptr: *const u8) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    // SAFETY: Caller passes a live `CowBuf` or `ForeignBuf` header aligned to 8 bytes.
+    let (data_ptr, len) = unsafe {
+        #[allow(clippy::cast_ptr_alignment)]
+        let hdr = ptr.cast::<u64>().read();
+        let is_foreign = (hdr >> 56) & 1 != 0;
+        if is_foreign {
+            #[allow(clippy::cast_ptr_alignment)]
+            let d = ptr.add(8).cast::<*const u8>().read();
+            #[allow(clippy::cast_ptr_alignment)]
+            let l = ptr.add(16).cast::<usize>().read();
+            (d, l)
+        } else {
+            #[allow(clippy::cast_ptr_alignment)]
+            let l = ptr.add(8).cast::<usize>().read();
+            (ptr.add(24), l)
+        }
+    };
+    if data_ptr.is_null() || len == 0 {
+        return String::new();
+    }
+    let clamped = len.min(16 * 1024 * 1024);
+    // SAFETY: `data_ptr` points to `clamped` readable UTF-8 bytes in the buffer.
+    let bytes = unsafe { std::slice::from_raw_parts(data_ptr, clamped) };
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+extern "C" fn kolv_rt_println(msg_ptr: *const u8) {
+    let text = read_kolv_str(msg_ptr);
+    JIT_RUN_CTX.with(|ctx| {
+        let mut guard = ctx.borrow_mut();
+        if guard.capture_stdout {
+            guard.stdout_buf.push_str(&text);
+            guard.stdout_buf.push('\n');
+        } else {
+            println!("{text}");
+        }
+    });
+}
+
+extern "C" fn kolv_rt_assert_eq_int(actual: i64, expected: i64) {
+    if actual != expected {
+        JIT_RUN_CTX.with(|ctx| {
+            let mut guard = ctx.borrow_mut();
+            if guard.test_failure.is_none() {
+                let mut msg = String::new();
+                let _ = write!(msg, "assertion failed: expected {expected}, got {actual}");
+                guard.test_failure = Some(msg);
+            }
+        });
+    }
+}
+
+extern "C" fn kolv_rt_assert_true(cond: i64) {
+    if cond == 0 {
+        JIT_RUN_CTX.with(|ctx| {
+            let mut guard = ctx.borrow_mut();
+            if guard.test_failure.is_none() {
+                guard.test_failure = Some("assertion failed: condition was false".to_owned());
+            }
+        });
+    }
+}
+
+extern "C" fn kolv_rt_cli_argc() -> i64 {
+    JIT_RUN_CTX.with(|ctx| i64::try_from(ctx.borrow().cli_args.len()).unwrap_or(0))
+}
+
+extern "C" fn kolv_rt_cli_arg_eq(idx: i64, expected_ptr: *const u8) -> i64 {
+    let expected = read_kolv_str(expected_ptr);
+    let matches = usize::try_from(idx).is_ok_and(|i| {
+        JIT_RUN_CTX.with(|ctx| ctx.borrow().cli_args.get(i).is_some_and(|a| a == &expected))
+    });
+    i64::from(matches)
 }

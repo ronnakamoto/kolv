@@ -111,6 +111,7 @@ pub struct HirFn {
     pub name: String,
     pub is_pub: bool,
     pub is_fip: bool,
+    pub is_test: bool,
     pub generic_params: Vec<HirGenericParam>,
     pub params: Vec<HirParam>,
     pub ret_ty: Option<TypeExpr>,

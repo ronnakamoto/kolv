@@ -129,6 +129,7 @@ fn empty_compile_result(diagnostics: Vec<Diagnostic>) -> MirCompileResult {
         module: MirModule {
             structs: rustc_hash::FxHashMap::default(),
             enums: rustc_hash::FxHashMap::default(),
+            strings: Vec::new(),
             vtables: Vec::new(),
             functions: Vec::new(),
         },
@@ -266,6 +267,7 @@ mod tests {
                 vec![("r".to_owned(), Ty::F64)],
             )]),
             enums: rustc_hash::FxHashMap::default(),
+            strings: Vec::new(),
             vtables: Vec::new(),
             functions: vec![MirFn {
                 name: "draw_circle".to_owned(),

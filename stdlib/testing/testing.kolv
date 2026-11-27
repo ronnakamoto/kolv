@@ -1,0 +1,32 @@
+fn assert_eq(actual: Int, expected: Int):
+    assert_eq_int(actual, expected)
+
+fn assert_ne(actual: Int, unexpected: Int):
+    assert_true(actual != unexpected)
+
+fn assert_ok_code(code: Int):
+    assert_eq_int(code, 0)
+
+fn assert_err_code(code: Int):
+    assert_true(code < 0)
+
+fn assert_fip_zero_alloc(allocs: Int):
+    assert_eq_int(allocs, 0)
+
+fn prop_lcg_next(seed: Int) -> Int:
+    return (seed * 3877 + 29573) % 139968
+
+fn prop_in_range(seed: Int, bound: Int) -> Int:
+    if bound <= 0:
+        return 0
+    return seed % bound
+
+@test
+fn test_testing_assertions():
+    assert_eq(2 + 2, 4)
+    assert_ne(2 + 2, 5)
+    assert_ok_code(0)
+    assert_err_code(-1)
+    assert_fip_zero_alloc(0)
+    let next = prop_lcg_next(42)
+    assert_true(prop_in_range(next, 100) < 100)

@@ -4,11 +4,20 @@
 
 extern crate alloc;
 
+pub mod abi_interop;
 pub mod cow;
 pub mod foreign;
 pub mod header;
 pub mod mem;
 pub mod panic;
+
+pub use abi_interop::{
+    ARROW_DEVICE_CPU, ARROW_DEVICE_CUDA, ARROW_DEVICE_METAL, ARROW_FLAG_DICTIONARY_ORDERED,
+    ARROW_FLAG_MAP_KEYS_SORTED, ARROW_FLAG_NULLABLE, ArrowArray, ArrowArrayStream,
+    ArrowDeviceArray, ArrowSchema, DLDataType, DLDevice, DLManagedTensor, DLManagedTensorVersioned,
+    DLPACK_MAJOR_VERSION, DLPACK_MINOR_VERSION, DLPackVersion, DLTensor, KDL_BFLOAT, KDL_BOOL,
+    KDL_CPU, KDL_CUDA, KDL_FLOAT, KDL_INT, KDL_METAL, KDL_UINT,
+};
 
 pub use cow::{
     CowBuf, CowCopyFn, cow_data_ptr, cow_layout, kolv_cow_alloc, kolv_cow_detach_if_shared,

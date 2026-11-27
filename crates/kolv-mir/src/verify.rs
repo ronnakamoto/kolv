@@ -422,7 +422,7 @@ fn collect_inst_uses(kind: &InstKind, out: &mut Vec<ValueId>) {
         InstKind::ConstInt(_)
         | InstKind::ConstFloat(_)
         | InstKind::ConstBool(_)
-        | InstKind::ConstStr
+        | InstKind::ConstStr(_)
         | InstKind::ConstUnit
         | InstKind::LoadLocal(_)
         | InstKind::DestSlot { .. }

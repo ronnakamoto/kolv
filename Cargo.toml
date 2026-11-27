@@ -16,6 +16,7 @@ members = [
     "crates/kolv-explain",
     "crates/kolv-lsp",
     "crates/kolv-cli",
+    "crates/kolv-pkg",
     "runtime/kolv-rt-core",
     "runtime/kolv-rt-sched",
 ]
@@ -41,6 +42,7 @@ kolv-codegen-llvm = { path = "crates/kolv-codegen-llvm" }
 kolv-ksum = { path = "crates/kolv-ksum" }
 kolv-explain = { path = "crates/kolv-explain" }
 kolv-lsp = { path = "crates/kolv-lsp" }
+kolv-pkg = { path = "crates/kolv-pkg" }
 kolv-rt-core = { path = "runtime/kolv-rt-core" }
 kolv-rt-sched = { path = "runtime/kolv-rt-sched" }
 

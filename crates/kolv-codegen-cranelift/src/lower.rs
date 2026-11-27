@@ -9,7 +9,7 @@ use cranelift_codegen::ir::{
 use cranelift_codegen::isa::{CallConv, TargetFrontendConfig};
 use cranelift_codegen::verify_function;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_module::{FuncId, Linkage, Module};
+use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 use kolv_hir::{BinaryOp, UnaryOp};
 use kolv_mir::{
     BlockId, InstKind, LocalKind, MirFn, MirModule, Terminator, ValueId, local_kind_of,
@@ -25,6 +25,13 @@ use crate::abi::{
 };
 
 const IMMORTAL_HEADER_BITS: i64 = (3_u64 << 62 | 1).cast_signed();
+
+#[derive(Debug)]
+enum ClifIntrinsic {
+    NotIntrinsic,
+    Void,
+    Value(Value),
+}
 
 /// Lowers every function in `mir` into `module`, optionally returning verified CLIF IR text.
 pub fn lower_mir_module<M: Module>(
@@ -43,6 +50,7 @@ pub fn lower_mir_module<M: Module>(
         let fid = module.declare_function(&f.name, Linkage::Export, &sig)?;
         local_fns.insert(f.name.clone(), fid);
     }
+    let str_ids = emit_string_globals(module, &mir.strings)?;
 
     let mut runtime_syms = FxHashMap::default();
     let mut fn_ctx = FunctionBuilderContext::new();
@@ -61,6 +69,7 @@ pub fn lower_mir_module<M: Module>(
             f,
             &layouts,
             &local_fns,
+            &str_ids,
             &mut runtime_syms,
             &mut ctx,
             &mut fn_ctx,
@@ -82,6 +91,31 @@ pub fn lower_mir_module<M: Module>(
     Ok((local_fns, clif_out))
 }
 
+fn emit_string_globals<M: Module>(
+    module: &mut M,
+    strings: &[String],
+) -> Result<Vec<DataId>, CodegenError> {
+    let mut ids = Vec::with_capacity(strings.len());
+    for (idx, s) in strings.iter().enumerate() {
+        let bytes = s.as_bytes();
+        let len = bytes.len() as u64;
+        let mut buf = Vec::with_capacity(24 + bytes.len() + 1);
+        buf.extend_from_slice(&IMMORTAL_HEADER_BITS.to_ne_bytes());
+        buf.extend_from_slice(&len.to_ne_bytes());
+        buf.extend_from_slice(&len.to_ne_bytes());
+        buf.extend_from_slice(bytes);
+        buf.push(0);
+        let sym = format!(".Lkolv_str_{idx}");
+        let did = module.declare_data(&sym, Linkage::Local, false, false)?;
+        let mut desc = DataDescription::new();
+        desc.define(buf.into_boxed_slice());
+        desc.set_align(8);
+        module.define_data(did, &desc)?;
+        ids.push(did);
+    }
+    Ok(ids)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lower_one_fn<M: Module>(
     module: &mut M,
@@ -89,6 +123,7 @@ fn lower_one_fn<M: Module>(
     mir_fn: &MirFn,
     layouts: &ModuleLayouts,
     local_fns: &FxHashMap<String, FuncId>,
+    str_ids: &[DataId],
     runtime_syms: &mut FxHashMap<RuntimeSym, FuncId>,
     ctx: &mut Context,
     fn_ctx: &mut FunctionBuilderContext,
@@ -143,6 +178,7 @@ fn lower_one_fn<M: Module>(
         mir_fn,
         layouts,
         local_fns,
+        str_ids,
         runtime_syms,
         builder: &mut builder,
         block_map: &block_map,
@@ -243,6 +279,7 @@ struct FnLowerer<'a, 'b, M: Module> {
     mir_fn: &'a MirFn,
     layouts: &'a ModuleLayouts,
     local_fns: &'a FxHashMap<String, FuncId>,
+    str_ids: &'a [DataId],
     runtime_syms: &'a mut FxHashMap<RuntimeSym, FuncId>,
     builder: &'a mut FunctionBuilder<'b>,
     block_map: &'a [cranelift_codegen::ir::Block],
@@ -283,6 +320,15 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         coerce_val(self.builder, val, target)
     }
 
+    fn lower_str_const(&mut self, idx: u32) -> Value {
+        if let Some(&did) = self.str_ids.get(idx as usize) {
+            let gv = self.module.declare_data_in_func(did, self.builder.func);
+            self.builder.ins().symbol_value(self.ptr_ty, gv)
+        } else {
+            self.builder.ins().iconst(self.ptr_ty, 0)
+        }
+    }
+
     fn lower_inst(&mut self, inst: &kolv_mir::MirInst) -> Result<(), CodegenError> {
         let res_id = inst.result;
         let out = match &inst.kind {
@@ -293,7 +339,8 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 self.builder.ins().f64const(f64::from_bits(*bits))
             }),
             InstKind::ConstBool(b) => Some(self.builder.ins().iconst(self.ptr_ty, i64::from(*b))),
-            InstKind::ConstStr | InstKind::ConstUnit | InstKind::MakeClosure { .. } => {
+            InstKind::ConstStr(idx) => Some(self.lower_str_const(*idx)),
+            InstKind::ConstUnit | InstKind::MakeClosure { .. } => {
                 Some(self.builder.ins().iconst(self.ptr_ty, 0))
             }
             InstKind::Copy(v)
@@ -358,8 +405,9 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 None
             }
         };
-        if let (Some(vid), Some(v)) = (res_id, out) {
-            self.values.insert(vid, v);
+        if let Some(vid) = res_id {
+            let bound = out.unwrap_or_else(|| self.builder.ins().iconst(self.ptr_ty, 0));
+            self.values.insert(vid, bound);
         }
         Ok(())
     }
@@ -701,7 +749,8 @@ impl<M: Module> FnLowerer<'_, '_, M> {
 
         let dest = self.val(dest_id)?;
         let val_ty = self.mir_fn.value_ty(val_id);
-        if let Some(sname) = ty_head_name(val_ty)
+        if field_offset == 0
+            && let Some(sname) = ty_head_name(val_ty)
             && self.layouts.is_struct_ty(val_ty)
         {
             let n = self.layouts.struct_field_count(sname);
@@ -930,18 +979,10 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         args: &[(kolv_mir::ParamOwnership, ValueId)],
         ret_ty: &Ty,
     ) -> Result<Option<Value>, CodegenError> {
-        if callee == "method::len"
-            && let Some((_, recv)) = args.first()
-        {
-            let r = self.val(*recv)?;
-            let (_, len) = self.emit_buf_ptr_len(r);
-            return Ok(Some(len));
-        }
-
-        if callee == "method::push" && args.len() == 2 {
-            let buf = self.val(args[0].1)?;
-            let elem = self.val(args[1].1)?;
-            return Ok(Some(self.lower_cow_push(buf, elem)));
+        match self.lower_intrinsic_call(callee, args)? {
+            ClifIntrinsic::Value(v) => return Ok(Some(v)),
+            ClifIntrinsic::Void => return Ok(None),
+            ClifIntrinsic::NotIntrinsic => {}
         }
 
         if let Some(&fid) = self.local_fns.get(callee) {
@@ -971,6 +1012,189 @@ impl<M: Module> FnLowerer<'_, '_, M> {
             let rty = clif_type_for_ty(ret_ty, self.ptr_ty);
             let z = self.builder.ins().iconst(self.ptr_ty, 0);
             Ok(Some(self.coerce(z, rty)))
+        }
+    }
+
+    fn lower_intrinsic_call(
+        &mut self,
+        callee: &str,
+        args: &[(kolv_mir::ParamOwnership, ValueId)],
+    ) -> Result<ClifIntrinsic, CodegenError> {
+        if callee == "method::len"
+            && let Some((_, recv)) = args.first()
+        {
+            let r = self.val(*recv)?;
+            let (_, len) = self.emit_buf_ptr_len(r);
+            return Ok(ClifIntrinsic::Value(len));
+        }
+
+        if callee == "method::as_bytes"
+            && let Some((_, recv)) = args.first()
+        {
+            let r = self.val(*recv)?;
+            return Ok(ClifIntrinsic::Value(self.coerce(r, self.ptr_ty)));
+        }
+
+        if callee == "method::push" && args.len() == 2 {
+            let buf = self.val(args[0].1)?;
+            let elem = self.val(args[1].1)?;
+            return Ok(ClifIntrinsic::Value(self.lower_cow_push(buf, elem)));
+        }
+
+        if matches!(callee, "sqrt" | "method::sqrt")
+            && let Some((_, arg)) = args.first()
+        {
+            let v = self.val(*arg)?;
+            let fv = self.coerce(v, types::F64);
+            return Ok(ClifIntrinsic::Value(self.builder.ins().sqrt(fv)));
+        }
+
+        if matches!(
+            callee,
+            "method::to_f64"
+                | "method::to_f32"
+                | "method::to_int"
+                | "method::to_i64"
+                | "method::to_u8"
+        ) && let Some((_, recv)) = args.first()
+        {
+            return Ok(ClifIntrinsic::Value(
+                self.lower_cast_intrinsic(callee, *recv)?,
+            ));
+        }
+
+        if matches!(
+            callee,
+            "bit_shl" | "bit_shr" | "bit_and" | "bit_or" | "bit_xor"
+        ) && let (Some((_, l_id)), Some((_, r_id))) = (args.first(), args.get(1))
+        {
+            let lv = self.val(*l_id)?;
+            let li = self.coerce(lv, self.ptr_ty);
+            let rv = self.val(*r_id)?;
+            let ri = self.coerce(rv, self.ptr_ty);
+            let out = match callee {
+                "bit_shl" => self.builder.ins().ishl(li, ri),
+                "bit_shr" => self.builder.ins().ushr(li, ri),
+                "bit_and" => self.builder.ins().band(li, ri),
+                "bit_or" => self.builder.ins().bor(li, ri),
+                _ => self.builder.ins().bxor(li, ri),
+            };
+            return Ok(ClifIntrinsic::Value(out));
+        }
+
+        if callee == "free_cell"
+            && let Some((_, arg_id)) = args.first()
+        {
+            let pv = self.val(*arg_id)?;
+            let ptr = self.coerce(pv, self.ptr_ty);
+            let bytes = self.layouts.enum_size_for_ty(self.mir_fn.value_ty(*arg_id));
+            let sz = self
+                .builder
+                .ins()
+                .iconst(self.ptr_ty, i64::try_from(bytes).unwrap_or(24));
+            let al = self.builder.ins().iconst(self.ptr_ty, 8);
+            self.call_runtime(RuntimeSym::KolvFree, &[ptr, sz, al])?;
+            return Ok(ClifIntrinsic::Void);
+        }
+
+        self.lower_runtime_hook_intrinsic(callee, args)
+    }
+
+    fn lower_cast_intrinsic(&mut self, callee: &str, recv: ValueId) -> Result<Value, CodegenError> {
+        let v = self.val(recv)?;
+        let vt = self.builder.func.dfg.value_type(v);
+        if matches!(
+            callee,
+            "method::to_int" | "method::to_i64" | "method::to_u8"
+        ) {
+            return Ok(if vt.is_float() {
+                self.builder.ins().fcvt_to_sint(self.ptr_ty, v)
+            } else {
+                self.coerce(v, self.ptr_ty)
+            });
+        }
+        let target = if callee == "method::to_f32" {
+            types::F32
+        } else {
+            types::F64
+        };
+        if vt == target {
+            return Ok(v);
+        }
+        Ok(match (vt, target) {
+            (types::F32, types::F64) => self.builder.ins().fpromote(types::F64, v),
+            (types::F64, types::F32) => self.builder.ins().fdemote(types::F32, v),
+            _ => {
+                let iv = self.coerce(v, self.ptr_ty);
+                self.builder.ins().fcvt_from_sint(target, iv)
+            }
+        })
+    }
+
+    fn lower_runtime_hook_intrinsic(
+        &mut self,
+        callee: &str,
+        args: &[(kolv_mir::ParamOwnership, ValueId)],
+    ) -> Result<ClifIntrinsic, CodegenError> {
+        match callee {
+            "alloc_count" => {
+                let r = self
+                    .call_runtime(RuntimeSym::KolvAllocCount, &[])?
+                    .unwrap_or_else(|| self.builder.ins().iconst(self.ptr_ty, 0));
+                Ok(ClifIntrinsic::Value(r))
+            }
+            "reset_alloc_count" => {
+                self.call_runtime(RuntimeSym::KolvResetAllocCount, &[])?;
+                Ok(ClifIntrinsic::Void)
+            }
+            "assert_eq_int" => {
+                if let (Some((_, a_id)), Some((_, e_id))) = (args.first(), args.get(1)) {
+                    let av = self.val(*a_id)?;
+                    let ai = self.coerce(av, self.ptr_ty);
+                    let ev = self.val(*e_id)?;
+                    let ei = self.coerce(ev, self.ptr_ty);
+                    self.call_runtime(RuntimeSym::KolvAssertEqInt, &[ai, ei])?;
+                }
+                Ok(ClifIntrinsic::Void)
+            }
+            "assert_true" => {
+                if let Some((_, c_id)) = args.first() {
+                    let cv = self.val(*c_id)?;
+                    let ci = self.coerce(cv, self.ptr_ty);
+                    self.call_runtime(RuntimeSym::KolvAssertTrue, &[ci])?;
+                }
+                Ok(ClifIntrinsic::Void)
+            }
+            "println" => {
+                if let Some((_, m_id)) = args.first() {
+                    let mv = self.val(*m_id)?;
+                    let mp = self.coerce(mv, self.ptr_ty);
+                    self.call_runtime(RuntimeSym::KolvPrintln, &[mp])?;
+                }
+                Ok(ClifIntrinsic::Void)
+            }
+            "cli_argc" => {
+                let r = self
+                    .call_runtime(RuntimeSym::KolvCliArgc, &[])?
+                    .unwrap_or_else(|| self.builder.ins().iconst(self.ptr_ty, 0));
+                Ok(ClifIntrinsic::Value(r))
+            }
+            "cli_arg_eq" => {
+                if let (Some((_, i_id)), Some((_, s_id))) = (args.first(), args.get(1)) {
+                    let iv = self.val(*i_id)?;
+                    let ii = self.coerce(iv, self.ptr_ty);
+                    let sv = self.val(*s_id)?;
+                    let sp = self.coerce(sv, self.ptr_ty);
+                    let r = self
+                        .call_runtime(RuntimeSym::KolvCliArgEq, &[ii, sp])?
+                        .unwrap_or_else(|| self.builder.ins().iconst(self.ptr_ty, 0));
+                    return Ok(ClifIntrinsic::Value(r));
+                }
+                Ok(ClifIntrinsic::Value(
+                    self.builder.ins().iconst(self.ptr_ty, 0),
+                ))
+            }
+            _ => Ok(ClifIntrinsic::NotIntrinsic),
         }
     }
 

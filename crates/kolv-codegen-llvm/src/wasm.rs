@@ -468,7 +468,7 @@ impl<'a> WasmFnLowerer<'a> {
             InstKind::ConstBool(b) => {
                 func.instruction(&Instruction::I64Const(i64::from(*b)));
             }
-            InstKind::ConstStr | InstKind::ConstUnit | InstKind::MakeClosure { .. } => {
+            InstKind::ConstStr(_) | InstKind::ConstUnit | InstKind::MakeClosure { .. } => {
                 func.instruction(&Instruction::I64Const(0));
             }
             InstKind::Copy(v)
