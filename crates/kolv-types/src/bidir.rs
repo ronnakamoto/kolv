@@ -597,13 +597,30 @@ impl<'a> TypeChecker<'a> {
         if let Some(lid) = root_local {
             let info = self.module.local(lid);
             if !info.is_mut {
-                let fix = (!info.is_param).then(|| FixIt {
-                    title: format!("change `let {}` to `var {}`", info.name, info.name),
-                    edits: vec![TextEdit {
-                        span: Span::empty(info.span.file, info.span.start.0),
-                        replacement: "var ".to_owned(),
-                    }],
-                    applicability: Applicability::MaybeIncorrect,
+                let fix = info.decl_kw_span.map(|kw_span| {
+                    if info.is_param {
+                        FixIt {
+                            title: format!("change parameter `{}` to `inout`", info.name),
+                            edits: vec![TextEdit {
+                                span: kw_span,
+                                replacement: if kw_span.is_empty() {
+                                    "inout ".to_owned()
+                                } else {
+                                    "inout".to_owned()
+                                },
+                            }],
+                            applicability: Applicability::MachineApplicable,
+                        }
+                    } else {
+                        FixIt {
+                            title: format!("change `let {}` to `var {}`", info.name, info.name),
+                            edits: vec![TextEdit {
+                                span: kw_span,
+                                replacement: "var".to_owned(),
+                            }],
+                            applicability: Applicability::MachineApplicable,
+                        }
+                    }
                 });
                 let mut diag = Diagnostic::error(
                     codes::E0210_IMMUTABLE_BINDING,
@@ -1143,7 +1160,21 @@ impl<'a> TypeChecker<'a> {
         hint: Option<&Ty>,
         span: Span,
     ) -> Option<Ty> {
-        if let Ty::Named { name, args: targs } = self.table.resolve(base_ty) {
+        let resolved = self.table.resolve(base_ty);
+        if resolved.is_numeric() {
+            let conv = match method {
+                "to_f64" => Some(Ty::F64),
+                "to_f32" => Some(Ty::F32),
+                "to_int" | "to_i64" => Some(Ty::Int),
+                "to_i32" => Some(Ty::I32),
+                "to_u64" => Some(Ty::U64),
+                _ => None,
+            };
+            if conv.is_some() {
+                return conv;
+            }
+        }
+        if let Ty::Named { name, args: targs } = resolved {
             if let Some(ty) =
                 self.synth_collection_method(base_expr, &name, &targs, method, args, hint, span)
             {

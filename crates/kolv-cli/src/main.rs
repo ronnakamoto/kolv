@@ -65,6 +65,9 @@ fn cli() -> Command {
         )
         .subcommand(Command::new("repl").about("Launch the interactive Kolv JIT REPL"))
         .subcommand(
+            Command::new("lsp").about("Start the Kolv Language Server over stdio (JSON-RPC)"),
+        )
+        .subcommand(
             Command::new("clean")
                 .about("Remove cached `.ksum` / CGU build artifacts")
                 .arg(
@@ -200,6 +203,7 @@ fn main() -> ExitCode {
             runner::run_file(file, fn_name)
         }
         Some(("repl", _)) => repl::run_repl_stdio(),
+        Some(("lsp", _)) => run_lsp_stdio(),
         Some(("clean", m)) => {
             let cache_dir = m.get_one::<PathBuf>("cache-dir").map_or_else(
                 || std::path::Path::new(".kolv/cache/host/cranelift"),
@@ -220,6 +224,29 @@ fn main() -> ExitCode {
         eprint!("{}", outcome.stderr);
     }
     ExitCode::from(u8::try_from(outcome.exit_code).unwrap_or(1))
+}
+
+fn run_lsp_stdio() -> runner::CliOutcome {
+    match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => {
+            rt.block_on(kolv_lsp::run_stdio_server());
+            // Do not block process exit waiting on Tokio's background stdin reader thread.
+            rt.shutdown_background();
+            runner::CliOutcome {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            }
+        }
+        Err(err) => runner::CliOutcome {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: format!("failed to start async runtime for kolv lsp: {err}\n"),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -344,6 +371,10 @@ mod tests {
             .try_get_matches_from(["kolv", "repl"])
             .expect("parse repl");
         assert_eq!(repl.subcommand_name(), Some("repl"));
+        let lsp = super::cli()
+            .try_get_matches_from(["kolv", "lsp"])
+            .expect("parse lsp");
+        assert_eq!(lsp.subcommand_name(), Some("lsp"));
         let _ = PathBuf::from(".");
     }
 

@@ -238,6 +238,30 @@ impl InferTable {
 }
 
 fn emit_mismatch(expected: &Ty, actual: &Ty, span: Span, diagnostics: &mut Vec<Diagnostic>) {
+    if let Ty::Named { name, args } = actual
+        && (name == "Result" || name == "Option")
+        && args.first() == Some(expected)
+    {
+        diagnostics.push(
+            Diagnostic::error(
+                codes::E0220_INVALID_TRY,
+                format!("unhandled `{actual}` value: expected `{expected}`; add `?` to propagate"),
+            )
+            .with_primary_label(span, "missing `?` propagation operator")
+            .with_note("use `?` to propagate `Err`/`None` or `match` explicitly")
+            .with_concept(ConceptTag::ResourceCleanup)
+            .with_fixit(FixIt {
+                title: "propagate with `?`".to_owned(),
+                edits: vec![TextEdit {
+                    span: Span::empty(span.file, span.end.0),
+                    replacement: "?".to_owned(),
+                }],
+                applicability: Applicability::MachineApplicable,
+            }),
+        );
+        return;
+    }
+
     let mut diag = Diagnostic::error(
         codes::E0203_TYPE_MISMATCH,
         format!("type mismatch: expected `{expected}`, found `{actual}`"),
@@ -246,17 +270,16 @@ fn emit_mismatch(expected: &Ty, actual: &Ty, span: Span, diagnostics: &mut Vec<D
     .with_concept(ConceptTag::TypeBoundary);
 
     // Offer explicit conversion quick-fix instead of silent coercion.
-    if expected.is_float() && actual.is_integer() {
+    if (expected.is_float() && actual.is_integer()) || (expected.is_integer() && actual.is_float())
+    {
+        let conv = expected.to_string().to_lowercase();
         diag = diag
             .with_note("Kolv forbids implicit numeric coercions")
             .with_fixit(FixIt {
-                title: format!(
-                    "convert explicitly with `.to_{}()`",
-                    expected.to_string().to_lowercase()
-                ),
+                title: format!("convert explicitly with `.to_{conv}()`"),
                 edits: vec![TextEdit {
                     span: Span::empty(span.file, span.end.0),
-                    replacement: format!(".to_{}()", expected.to_string().to_lowercase()),
+                    replacement: format!(".to_{conv}()"),
                 }],
                 applicability: Applicability::MachineApplicable,
             });

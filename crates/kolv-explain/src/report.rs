@@ -10,14 +10,14 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 /// Representation classification for one function parameter.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ParamRepr {
     pub name: String,
     pub repr: String,
 }
 
 /// Source-mapped optimization / RC / safety event site.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ExplainLineSite {
     pub line: u32,
     pub col: u32,
@@ -26,7 +26,7 @@ pub struct ExplainLineSite {
 }
 
 /// Complete explanation summary for one compiled Kolv function.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FnExplainReport {
     pub fn_name: String,
     pub params: Vec<ParamRepr>,
@@ -46,7 +46,7 @@ pub struct FnExplainReport {
 }
 
 /// Module-level `kolv explain` report.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ExplainReport {
     pub file_path: String,
     pub functions: Vec<FnExplainReport>,

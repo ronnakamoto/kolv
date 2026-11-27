@@ -33,6 +33,7 @@ pub fn resolve_bundle_modes(
                 if let ExprKind::Field { base, name } = &module.expr(*callee).kind
                     && is_mutating_method(name)
                 {
+                    inout_exprs.insert(expr.id);
                     mark_receiver_chain(module, *base, &mut inout_exprs);
                 }
                 if let Some(sig) = callee_sig_modes(module, types, *callee) {
@@ -59,7 +60,14 @@ pub fn resolve_bundle_modes(
             || matches!(
                 &expr.kind,
                 ExprKind::Call { callee, .. }
-                    if matches!(&module.expr(*callee).kind, ExprKind::Field { name, .. } if name == "at")
+                    if matches!(
+                        &module.expr(*callee).kind,
+                        ExprKind::Field { name, .. }
+                            if matches!(
+                                name.as_str(),
+                                "at" | "entry" | "get" | "push" | "pop" | "insert" | "remove" | "clear" | "sort"
+                            )
+                    )
             );
         if !is_bundle_site {
             continue;

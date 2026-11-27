@@ -97,7 +97,7 @@ pub fn check_match_exhaustiveness(
                 title: format!("add missing arm `{rendered} => ...`"),
                 edits: vec![TextEdit {
                     span: Span::empty(match_span.file, insert_pos.0),
-                    replacement: format!("\n        {rendered} => todo!()"),
+                    replacement: format!("\n        {rendered} => todo()"),
                 }],
                 applicability: Applicability::HasPlaceholders,
             }),

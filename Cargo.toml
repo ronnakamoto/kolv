@@ -14,6 +14,7 @@ members = [
     "crates/kolv-codegen-llvm",
     "crates/kolv-ksum",
     "crates/kolv-explain",
+    "crates/kolv-lsp",
     "crates/kolv-cli",
     "runtime/kolv-rt-core",
     "runtime/kolv-rt-sched",
@@ -39,6 +40,7 @@ kolv-codegen-cranelift = { path = "crates/kolv-codegen-cranelift" }
 kolv-codegen-llvm = { path = "crates/kolv-codegen-llvm" }
 kolv-ksum = { path = "crates/kolv-ksum" }
 kolv-explain = { path = "crates/kolv-explain" }
+kolv-lsp = { path = "crates/kolv-lsp" }
 kolv-rt-core = { path = "runtime/kolv-rt-core" }
 kolv-rt-sched = { path = "runtime/kolv-rt-sched" }
 
@@ -56,6 +58,8 @@ rustc-hash = "2.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+tower-lsp = "0.20"
 tracing = "0.1"
 wasm-encoder = "0.263"
 wasmparser = "0.263"

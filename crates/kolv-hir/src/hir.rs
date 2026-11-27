@@ -90,6 +90,7 @@ pub struct LocalInfo {
     pub is_mut: bool,
     pub is_param: bool,
     pub param_mode: Option<PassMode>,
+    pub decl_kw_span: Option<Span>,
     pub span: Span,
 }
 
@@ -246,6 +247,7 @@ pub enum AssignOp {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CallArg {
     pub label: Option<String>,
+    pub explicit_inout: bool,
     pub expr: ExprId,
     pub span: Span,
 }

@@ -39,9 +39,11 @@ pub fn lower_file(db: &Database, file: FileId) -> Result<Arc<LowerResult>, Cance
         };
         let root = parsed.syntax(fid);
         let out = lower::lower_cst(&root);
+        let mut diagnostics = parsed.diagnostics.clone();
+        diagnostics.extend(out.diagnostics);
         LowerResult {
             module: out.module,
-            diagnostics: out.diagnostics,
+            diagnostics,
         }
     })
 }
@@ -123,6 +125,21 @@ mod tests {
         let ok = "struct GoodNode:\n    edges: Vec[Id[GoodNode]]\n\nenum Tree:\n    Leaf(Int)\n    Node(Tree, Tree)\n";
         let res_ok = lower_source(FileId(1), ok);
         assert!(res_ok.diagnostics.is_empty(), "{:?}", res_ok.diagnostics);
+
+        let diag = res
+            .diagnostics
+            .iter()
+            .find(|d| d.code == codes::E0205_CYCLIC_ADT)
+            .expect("cyclic diag");
+        assert_ne!(diag.fixits.len(), 0);
+        let fixed = kolv_diag::apply_edits(cyclic, &diag.fixits[0].edits).expect("apply");
+        assert!(fixed.contains("next: Id[BadNode]"), "{fixed}");
+        let res_fixed = lower_source(FileId(2), &fixed);
+        assert!(
+            res_fixed.diagnostics.is_empty(),
+            "{:?}",
+            res_fixed.diagnostics
+        );
     }
 
     #[test]

@@ -73,7 +73,8 @@ pub fn check_borrows(
 
 fn reject_mode_in_storage(ty: &TypeExpr, ctx: &str, diagnostics: &mut Vec<Diagnostic>) {
     match ty {
-        TypeExpr::Mode { mode, span, .. } if matches!(mode, PassMode::In | PassMode::Inout) => {
+        TypeExpr::Mode { mode, inner, span } if matches!(mode, PassMode::In | PassMode::Inout) => {
+            let prefix_span = kolv_span::Span::new(span.file, span.start.0, inner.span().start.0);
             diagnostics.push(
                 Diagnostic::error(
                     codes::E0303_ESCAPING_BORROW,
@@ -83,8 +84,16 @@ fn reject_mode_in_storage(ty: &TypeExpr, ctx: &str, diagnostics: &mut Vec<Diagno
                     *span,
                     "borrows are second-class and cannot escape call scopes",
                 )
-                .with_note("return an owned value or store an `Id[T]` arena handle instead")
-                .with_concept(ConceptTag::BorrowMode),
+                .with_note("second-class borrows (`in`/`inout`) only live for one call scope; return an owned value, move with `take`, or store an `Id[T]` handle")
+                .with_concept(ConceptTag::BorrowMode)
+                .with_fixit(FixIt {
+                    title: "return/store owned value instead of second-class borrow".to_owned(),
+                    edits: vec![TextEdit {
+                        span: prefix_span,
+                        replacement: String::new(),
+                    }],
+                    applicability: Applicability::MachineApplicable,
+                }),
             );
         }
         TypeExpr::Named { args, .. } => {
@@ -348,15 +357,31 @@ impl FnBorrowChecker<'_> {
                         "`inout` argument must be mutable (`var` or `inout`)",
                     )
                     .with_concept(ConceptTag::BorrowMode);
-                    if !info.is_param {
-                        diag = diag.with_fixit(FixIt {
-                            title: format!("make `{}` mutable (`var`)", info.name),
-                            edits: vec![TextEdit {
-                                span: Span::empty(info.span.file, info.span.start.0),
-                                replacement: "var ".to_owned(),
-                            }],
-                            applicability: Applicability::MaybeIncorrect,
-                        });
+                    if let Some(kw_span) = info.decl_kw_span {
+                        let fix = if info.is_param {
+                            FixIt {
+                                title: format!("change parameter `{}` to `inout`", info.name),
+                                edits: vec![TextEdit {
+                                    span: kw_span,
+                                    replacement: if kw_span.is_empty() {
+                                        "inout ".to_owned()
+                                    } else {
+                                        "inout".to_owned()
+                                    },
+                                }],
+                                applicability: Applicability::MachineApplicable,
+                            }
+                        } else {
+                            FixIt {
+                                title: format!("make `{}` mutable (`var`)", info.name),
+                                edits: vec![TextEdit {
+                                    span: kw_span,
+                                    replacement: "var".to_owned(),
+                                }],
+                                applicability: Applicability::MachineApplicable,
+                            }
+                        };
+                        diag = diag.with_fixit(fix);
                     }
                     self.diagnostics.push(diag);
                 }

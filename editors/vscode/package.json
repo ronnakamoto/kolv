@@ -1,0 +1,79 @@
+{
+  "name": "kolv",
+  "displayName": "Kolv Language Support",
+  "description": "Language server, syntax highlighting, format-on-save, and ownership explanations for Kolv",
+  "version": "0.1.0",
+  "publisher": "kolv-lang",
+  "license": "MIT OR Apache-2.0",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:kolv"
+  ],
+  "main": "./out/extension.js",
+  "scripts": {
+    "build": "tsc -p ."
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "kolv",
+        "aliases": [
+          "Kolv",
+          "kolv"
+        ],
+        "extensions": [
+          ".kolv"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "kolv",
+        "scopeName": "source.kolv",
+        "path": "./syntaxes/kolv.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "kolv.explainFunction",
+        "title": "Kolv: Explain Function"
+      }
+    ],
+    "configurationDefaults": {
+      "[kolv]": {
+        "editor.formatOnSave": true,
+        "editor.tabSize": 4,
+        "editor.insertSpaces": true
+      }
+    },
+    "configuration": {
+      "title": "Kolv",
+      "properties": {
+        "kolv.lsp.path": {
+          "type": "string",
+          "default": "kolv",
+          "description": "Path to the Kolv CLI executable used to launch `kolv lsp` and `kolv explain`."
+        },
+        "kolv.explain.overlay": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show `@fip`, RC count, and `Capsule` detach summaries in hover and inlay hints."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.3.3"
+  }
+}

@@ -64,7 +64,20 @@ fn dfs(
                         .with_note(
                             "value structs cannot form cycles; use `Arena[Node]` + `Id[Node]` for graphs or a recursive `enum` for trees",
                         )
-                        .with_concept(ConceptTag::ArenaHandle),
+                        .with_help(format!(
+                            "store nodes in an `Arena[{target}]` and reference them via `Id[{target}]`"
+                        ))
+                        .with_concept(ConceptTag::ArenaHandle)
+                        .with_fixit(kolv_diag::FixIt {
+                            title: format!(
+                                "replace direct recursive field with arena handle `Id[{target}]`"
+                            ),
+                            edits: vec![kolv_diag::TextEdit {
+                                span: field.ty.span(),
+                                replacement: format!("Id[{target}]"),
+                            }],
+                            applicability: kolv_diag::Applicability::MachineApplicable,
+                        }),
                     );
                 }
                 None => dfs(dep_idx, module, name_to_idx, state, diagnostics),

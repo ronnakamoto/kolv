@@ -985,6 +985,9 @@ impl Parser<'_> {
                 self.bump(); // named label
                 self.bump(); // :
             }
+            if self.at(SyntaxKind::InoutKw) {
+                self.bump(); // optional explicit call-site `inout` marker
+            }
             self.parse_expr();
             am.complete(self, SyntaxKind::Arg);
             if !self.eat(SyntaxKind::Comma) {

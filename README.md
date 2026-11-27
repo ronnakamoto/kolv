@@ -17,8 +17,11 @@ A statically typed, AOT-compiled programming language built on Mutable Value Sem
 - `crates/kolv-codegen-llvm` — LLVM + ThinLTO release backend, TPDE-legal subset verifier, and WebAssembly/WIT Component backend.
 - `crates/kolv-ksum` — Versioned `.ksum` binary module summaries, interprocedural RC elision metadata, and content-addressed CGU cache.
 - `crates/kolv-explain` — Machine- and human-readable ownership, RC, `@fip`, DPS, TRMC, and `Capsule` detach diagnostics (`kolv explain`).
-- `crates/kolv-cli` — Unified compiler CLI (`kolv run`, `repl`, `build`, `check`, `fmt`, `explain`, `clean`, `test`).
+- `crates/kolv-lsp` — Incremental LSP server (`kolv lsp`) backed by `kolv-db` with quick-fixes, explain hovers, and inlay hints.
+- `crates/kolv-cli` — Unified compiler CLI (`kolv run`, `repl`, `build`, `check`, `fmt`, `explain`, `lsp`, `clean`, `test`).
+- `editors/vscode/` — Thin VS Code extension with TextMate grammar and LSP integration.
 - `benchmarks/compile_scale/` — Synthetic multi-module workspace generator and incremental compile benchmark harness.
+- `tests/lsp_e2e/` — JSON-RPC stdio end-to-end LSP tests and incremental latency benchmark.
 - `tests/m1_stress/` — Native execution, COW, Arena, `@fip` TRMC/reuse, parallel `Capsule`, and zero-copy C FFI stress suite.
 - `tests/ui/codegen/` — LLVM `noalias`/SIMD auto-vectorization, TPDE-legal IR subset, and WASM Component fixtures.
 - `runtime/kolv-rt-core` — Zero-runtime `#![no_std]` C-ABI core (headers, allocator hooks, COW detach, foreign buffer views).

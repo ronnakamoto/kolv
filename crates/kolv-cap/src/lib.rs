@@ -1,5 +1,6 @@
 //! Static safety verification: second-class borrows, System Capless, `Capsule`, and `@fip`.
 
+pub mod alias_hint;
 pub mod borrows;
 pub mod bundle_mode;
 pub mod capless;
@@ -46,6 +47,7 @@ pub fn check_module_safety(module: &HirModule, types: &TypecheckResult) -> CapCh
     let mut diagnostics = Vec::new();
     let bundle_modes = bundle_mode::resolve_bundle_modes(module, types, &mut diagnostics);
     let borrow_map = borrows::check_borrows(module, types, &mut diagnostics);
+    alias_hint::check_value_copy_alias_hints(module, types, &mut diagnostics);
     capless::check_captures_and_handlers(module, types, &mut diagnostics);
     let capsule_map = concurrency::check_concurrency_and_capsules(module, types, &mut diagnostics);
     let fip_map = fip::verify_fip_functions(module, types, &mut diagnostics);
@@ -288,6 +290,59 @@ mod tests {
                 res.fn_summaries["bump_counter"].capsule_returns[0].0,
                 CapsuleReturnKind::ZeroCopy
             )]
+        );
+    }
+
+    #[test]
+    fn fixits_for_inout_escape_fip_and_value_copy_hint() {
+        let missing_inout =
+            "fn bump(x: inout Int):\n    return\n\nfn caller(y: in Int):\n    bump(y)\n";
+        let r1 = verify_source(FileId(30), missing_inout);
+        let d1 = r1
+            .diagnostics
+            .iter()
+            .find(|d| d.code == codes::E0302_MISSING_INOUT)
+            .expect("E0302");
+        let fixed1 =
+            kolv_diag::apply_edits(missing_inout, &d1.fixits[0].edits).expect("apply inout");
+        assert!(fixed1.contains("caller(y: inout Int)"), "{fixed1}");
+        assert_eq!(verify_source(FileId(30), &fixed1).diagnostics.len(), 0);
+
+        let esc = "fn leak(x: in Int) -> in Int:\n    return x\n";
+        let r2 = verify_source(FileId(31), esc);
+        let d2 = r2
+            .diagnostics
+            .iter()
+            .find(|d| d.code == codes::E0303_ESCAPING_BORROW)
+            .expect("E0303");
+        let fixed2 = kolv_diag::apply_edits(esc, &d2.fixits[0].edits).expect("apply owned ret");
+        assert!(fixed2.contains("-> Int:"), "{fixed2}");
+        assert_eq!(verify_source(FileId(31), &fixed2).diagnostics.len(), 0);
+
+        let fip_alias = "enum Tree:\n    Leaf(Int)\n    Node(Tree, Tree)\n\n@fip\nfn bad_mirror(take tree: Tree) -> Tree:\n    let saved = tree\n    match tree:\n        Leaf(v) => Leaf(v)\n        Node(l, r) => Node(l, r)\n";
+        let r3 = verify_source(FileId(32), fip_alias);
+        let d3 = r3
+            .diagnostics
+            .iter()
+            .find(|d| d.code == codes::E0501_FIP_ALLOCATION)
+            .expect("E0501");
+        assert!(
+            d3.labels
+                .iter()
+                .any(|l| l.message.contains("retaining alias"))
+        );
+        let fixed3 =
+            kolv_diag::apply_edits(fip_alias, &d3.fixits[0].edits).expect("apply remove alias");
+        assert_eq!(verify_source(FileId(32), &fixed3).diagnostics.len(), 0);
+
+        let py_copy = "fn py_habit() -> Int:\n    var a = [1, 2]\n    var b = a\n    b.push(3)\n    return a.len()\n";
+        let r4 = verify_source(FileId(33), py_copy);
+        assert!(
+            r4.diagnostics
+                .iter()
+                .any(|d| d.code == codes::N0301_VALUE_COPY_HINT),
+            "{:?}",
+            r4.diagnostics
         );
     }
 }

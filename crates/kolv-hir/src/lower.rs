@@ -73,6 +73,7 @@ impl LowerCtx {
         is_mut: bool,
         is_param: bool,
         param_mode: Option<PassMode>,
+        decl_kw_span: Option<Span>,
         span: Span,
     ) -> LocalId {
         let id = LocalId(self.module.locals.len() as u32);
@@ -82,6 +83,7 @@ impl LowerCtx {
             is_mut,
             is_param,
             param_mode,
+            decl_kw_span,
             span,
         });
         if let Some(scope) = self.scopes.last_mut() {
@@ -131,9 +133,15 @@ impl LowerCtx {
         }
     }
 
-    fn lower_opt_pat(&mut self, node: &SyntaxNode, is_mut: bool, fallback_span: Span) -> PatId {
+    fn lower_opt_pat(
+        &mut self,
+        node: &SyntaxNode,
+        is_mut: bool,
+        decl_kw_span: Option<Span>,
+        fallback_span: Span,
+    ) -> PatId {
         match find_child(node, SyntaxKind::Pattern) {
-            Some(p) => self.lower_pat(&p, is_mut),
+            Some(p) => self.lower_pat(&p, is_mut, decl_kw_span),
             None => self.alloc_pat(PatKind::Error, fallback_span),
         }
     }
@@ -172,7 +180,14 @@ impl LowerCtx {
                     let (pat, ty, init) = self.lower_let_parts(&child);
                     let local = match self.module.pat(pat).kind {
                         PatKind::Bind { local, .. } => local,
-                        _ => self.bind_local("_top".to_owned(), is_mut, false, None, child.span()),
+                        _ => self.bind_local(
+                            "_top".to_owned(),
+                            is_mut,
+                            false,
+                            None,
+                            None,
+                            child.span(),
+                        ),
                     };
                     self.module.top_bindings.push(HirTopBinding {
                         local,
@@ -436,8 +451,20 @@ impl LowerCtx {
             let pname = first_ident(&child).map_or_else(|| "_".to_owned(), |t| t.text().to_owned());
             let mode = extract_param_mode(&child).unwrap_or(PassMode::In);
             let ty = find_type_child(&child).map(|t| lower_type_ref(&t));
+            let kw_span = find_child(&child, SyntaxKind::ParamMode)
+                .map(|m| m.span())
+                .or_else(|| {
+                    find_type_child(&child).map(|t| Span::empty(t.span().file, t.span().start.0))
+                });
             let is_mut = mode == PassMode::Inout || mode == PassMode::Take;
-            let local = self.bind_local(pname.clone(), is_mut, true, Some(mode), child.span());
+            let local = self.bind_local(
+                pname.clone(),
+                is_mut,
+                true,
+                Some(mode),
+                kw_span,
+                child.span(),
+            );
             params.push(HirParam {
                 local,
                 name: pname,
@@ -476,7 +503,7 @@ impl LowerCtx {
                 )
             }
             SyntaxKind::WithStmt => {
-                let pat = self.lower_opt_pat(node, false, span);
+                let pat = self.lower_opt_pat(node, false, None, span);
                 let init = self.lower_first_expr(node, span);
                 let body = find_child(node, SyntaxKind::Block)
                     .map(|b| self.lower_block(&b))
@@ -499,7 +526,7 @@ impl LowerCtx {
             SyntaxKind::ContinueStmt => self.alloc_stmt(StmtKind::Continue, span),
             SyntaxKind::ForStmt => {
                 self.push_scope();
-                let pat = self.lower_opt_pat(node, false, span);
+                let pat = self.lower_opt_pat(node, false, None, span);
                 let iter = self.lower_first_expr(node, span);
                 let body = find_child(node, SyntaxKind::Block)
                     .map(|b| self.lower_block(&b))
@@ -549,11 +576,13 @@ impl LowerCtx {
 
     fn lower_let_parts(&mut self, node: &SyntaxNode) -> (PatId, Option<TypeExpr>, ExprId) {
         let is_mut = node.kind() == SyntaxKind::VarStmt;
+        let kw_span = find_token_span(node, SyntaxKind::LetKw)
+            .or_else(|| find_token_span(node, SyntaxKind::VarKw));
         let span = node.span();
         // Lower init before binding pattern so RHS cannot reference itself prematurely.
         let init = self.lower_first_expr(node, span);
         let ty = find_type_child(node).map(|t| lower_type_ref(&t));
-        let pat = self.lower_opt_pat(node, is_mut, span);
+        let pat = self.lower_opt_pat(node, is_mut, kw_span, span);
         (pat, ty, init)
     }
 
@@ -721,8 +750,10 @@ impl LowerCtx {
                     None
                 };
                 let expr = self.lower_first_expr(&arg_node, arg_node.span());
+                let explicit_inout = has_token(&arg_node, SyntaxKind::InoutKw);
                 args.push(CallArg {
                     label,
+                    explicit_inout,
                     expr,
                     span: arg_node.span(),
                 });
@@ -759,8 +790,21 @@ impl LowerCtx {
                     first_ident(&pnode).map_or_else(|| "_".to_owned(), |t| t.text().to_owned());
                 let mode = extract_param_mode(&pnode).unwrap_or(PassMode::In);
                 let ty = find_type_child(&pnode).map(|t| lower_type_ref(&t));
+                let kw_span = find_child(&pnode, SyntaxKind::ParamMode)
+                    .map(|m| m.span())
+                    .or_else(|| {
+                        find_type_child(&pnode)
+                            .map(|t| Span::empty(t.span().file, t.span().start.0))
+                    });
                 let is_mut = mode == PassMode::Inout || mode == PassMode::Take;
-                let local = self.bind_local(pname.clone(), is_mut, true, Some(mode), pnode.span());
+                let local = self.bind_local(
+                    pname.clone(),
+                    is_mut,
+                    true,
+                    Some(mode),
+                    kw_span,
+                    pnode.span(),
+                );
                 params.push(ClosureParam {
                     local,
                     name: pname,
@@ -834,7 +878,7 @@ impl LowerCtx {
                 continue;
             }
             self.push_scope();
-            let pat = self.lower_opt_pat(&arm, false, arm.span());
+            let pat = self.lower_opt_pat(&arm, false, None, arm.span());
             let mut body_stmts = Vec::new();
             let mut body_expr = None;
             if let Some(blk) = find_child(&arm, SyntaxKind::Block) {
@@ -853,7 +897,7 @@ impl LowerCtx {
         self.alloc_expr(ExprKind::Match { scrutinee, arms }, span)
     }
 
-    fn lower_pat(&mut self, node: &SyntaxNode, is_mut: bool) -> PatId {
+    fn lower_pat(&mut self, node: &SyntaxNode, is_mut: bool, decl_kw_span: Option<Span>) -> PatId {
         let span = node.span();
         let child_pats: Vec<SyntaxNode> = node
             .children()
@@ -890,18 +934,18 @@ impl LowerCtx {
             if is_ctor {
                 let args = child_pats
                     .iter()
-                    .map(|cp| self.lower_pat(cp, is_mut))
+                    .map(|cp| self.lower_pat(cp, is_mut, None))
                     .collect();
                 return self.alloc_pat(PatKind::Constructor { name, args }, span);
             }
-            let local = self.bind_local(name.clone(), is_mut, false, None, span);
+            let local = self.bind_local(name.clone(), is_mut, false, None, decl_kw_span, span);
             return self.alloc_pat(PatKind::Bind { name, local }, span);
         }
 
         if has_token(node, SyntaxKind::LParen) {
             let elems = child_pats
                 .iter()
-                .map(|cp| self.lower_pat(cp, is_mut))
+                .map(|cp| self.lower_pat(cp, is_mut, None))
                 .collect();
             return self.alloc_pat(PatKind::Tuple(elems), span);
         }
@@ -1038,6 +1082,13 @@ fn first_ident(node: &SyntaxNode) -> Option<SyntaxToken> {
 
 fn has_token(node: &SyntaxNode, kind: SyntaxKind) -> bool {
     node.tokens().into_iter().any(|t| t.kind() == kind)
+}
+
+fn find_token_span(node: &SyntaxNode, kind: SyntaxKind) -> Option<Span> {
+    node.tokens()
+        .into_iter()
+        .find(|t| t.kind() == kind)
+        .map(|t| t.span())
 }
 
 fn extract_param_mode(node: &SyntaxNode) -> Option<PassMode> {

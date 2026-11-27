@@ -111,6 +111,7 @@ pub mod codes {
     pub const E0601_CONCURRENT_ALIAS_MUT: ErrorCode = ErrorCode::err(601);
     pub const E0801_CORRUPT_KSUM: ErrorCode = ErrorCode::err(801);
     pub const N0301_VALUE_COPY_HINT: ErrorCode = ErrorCode::note(301);
+    pub const N0601_CAPSULE_DETACH_HINT: ErrorCode = ErrorCode::note(601);
 }
 
 /// Learning-model concept classification used for onboarding telemetry and pedagogy.

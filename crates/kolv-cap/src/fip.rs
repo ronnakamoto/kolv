@@ -1,6 +1,6 @@
 //! Static `@fip` ("Fully In-Place") linear reuse-credit verifier.
 
-use kolv_diag::{ConceptTag, Diagnostic, codes};
+use kolv_diag::{Applicability, ConceptTag, Diagnostic, FixIt, TextEdit, codes};
 use kolv_hir::{ExprId, ExprKind, HirFn, HirModule, LocalId, PatKind, StmtId, StmtKind};
 use kolv_syntax::PassMode;
 use kolv_types::{Ty, TypecheckResult};
@@ -76,7 +76,7 @@ fn verify_stmts(
     types: &TypecheckResult,
     stmts: &[StmtId],
     credits: usize,
-    extra_aliases: &FxHashMap<LocalId, kolv_span::Span>,
+    extra_aliases: &FxHashMap<LocalId, (kolv_span::Span, kolv_span::Span)>,
     reuse_sites: &mut Vec<FipReuseSite>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> usize {
@@ -84,6 +84,7 @@ fn verify_stmts(
     let mut aliases = extra_aliases.clone();
 
     for &sid in stmts {
+        let stmt_span = module.stmt(sid).span;
         match &module.stmt(sid).kind {
             StmtKind::Let { pat, init, .. } => {
                 cur_credits = verify_expr(
@@ -106,7 +107,7 @@ fn verify_stmts(
                         .get(src_lid.0 as usize)
                         .is_some_and(Ty::is_unboxed_scalar);
                     if !is_scalar && let PatKind::Bind { .. } = module.pat(*pat).kind {
-                        aliases.insert(*src_lid, module.expr(*init).span);
+                        aliases.insert(*src_lid, (module.expr(*init).span, stmt_span));
                     }
                 }
             }
@@ -161,7 +162,7 @@ fn verify_expr(
     types: &TypecheckResult,
     id: ExprId,
     credits: usize,
-    aliases: &FxHashMap<LocalId, kolv_span::Span>,
+    aliases: &FxHashMap<LocalId, (kolv_span::Span, kolv_span::Span)>,
     reuse_sites: &mut Vec<FipReuseSite>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> usize {
@@ -267,7 +268,7 @@ fn verify_match(
     scrutinee: ExprId,
     arms: &[kolv_hir::MatchArm],
     credits: usize,
-    aliases: &FxHashMap<LocalId, kolv_span::Span>,
+    aliases: &FxHashMap<LocalId, (kolv_span::Span, kolv_span::Span)>,
     reuse_sites: &mut Vec<FipReuseSite>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> usize {
@@ -280,7 +281,7 @@ fn verify_match(
     });
 
     if let Some(lid) = scrut_local
-        && let Some(alias_span) = aliases.get(&lid)
+        && let Some((alias_span, alias_stmt_span)) = aliases.get(&lid)
     {
         diagnostics.push(
             Diagnostic::error(
@@ -292,7 +293,16 @@ fn verify_match(
             )
             .with_primary_label(span, "cannot obtain unique reuse token here")
             .with_secondary_label(*alias_span, "retaining alias created here")
-            .with_concept(ConceptTag::FipAllocation),
+            .with_help("remove the retaining alias or pass ownership with `take` so Perceus can reuse the allocation in place")
+            .with_concept(ConceptTag::FipAllocation)
+            .with_fixit(FixIt {
+                title: "remove retaining alias binding".to_owned(),
+                edits: vec![TextEdit {
+                    span: *alias_stmt_span,
+                    replacement: String::new(),
+                }],
+                applicability: Applicability::MaybeIncorrect,
+            }),
         );
     }
 
@@ -336,7 +346,7 @@ fn verify_call(
     callee: ExprId,
     args: &[kolv_hir::CallArg],
     mut credits: usize,
-    aliases: &FxHashMap<LocalId, kolv_span::Span>,
+    aliases: &FxHashMap<LocalId, (kolv_span::Span, kolv_span::Span)>,
     reuse_sites: &mut Vec<FipReuseSite>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> usize {

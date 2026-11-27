@@ -281,4 +281,61 @@ mod tests {
             "nested inference took too long: {elapsed:?}"
         );
     }
+
+    #[test]
+    fn fixits_for_let_mutation_coercion_try_and_match_roundtrip() {
+        let mut_let = "fn mut_let():\n    let xs = Vec[Int].new()\n    xs.push(1)\n";
+        let r1 = typecheck_source(FileId(0), mut_let);
+        let d1 = r1
+            .diagnostics
+            .iter()
+            .find(|d| d.code == codes::E0210_IMMUTABLE_BINDING)
+            .expect("E0210");
+        let fixed1 = kolv_diag::apply_edits(mut_let, &d1.fixits[0].edits).expect("apply let->var");
+        assert!(fixed1.contains("var xs ="), "{fixed1}");
+        assert_eq!(typecheck_source(FileId(0), &fixed1).diagnostics.len(), 0);
+
+        let bad_coerce = "fn mix(x: Int) -> F64:\n    return x\n";
+        let r2 = typecheck_source(FileId(1), bad_coerce);
+        let d2 = r2
+            .diagnostics
+            .iter()
+            .find(|d| d.code == codes::E0203_TYPE_MISMATCH)
+            .expect("E0203");
+        let fixed2 =
+            kolv_diag::apply_edits(bad_coerce, &d2.fixits[0].edits).expect("apply .to_f64()");
+        assert!(fixed2.contains("x.to_f64()"), "{fixed2}");
+        assert_eq!(typecheck_source(FileId(1), &fixed2).diagnostics.len(), 0);
+
+        let missing_try = "fn inner() -> Result[Int, Str]:\n    return Ok(1)\n\nfn caller() -> Result[Int, Str]:\n    let v: Int = inner()\n    return Ok(v)\n";
+        let r3 = typecheck_source(FileId(2), missing_try);
+        let d3 = r3
+            .diagnostics
+            .iter()
+            .find(|d| d.code == codes::E0220_INVALID_TRY)
+            .expect("E0220");
+        let fixed3 = kolv_diag::apply_edits(missing_try, &d3.fixits[0].edits).expect("apply ?");
+        assert!(fixed3.contains("inner()?"), "{fixed3}");
+        assert!(
+            typecheck_source(FileId(2), &fixed3).diagnostics.is_empty(),
+            "{:?}",
+            typecheck_source(FileId(2), &fixed3).diagnostics
+        );
+
+        let bad_match = "enum Color:\n    Red\n    Green\n    Blue\n\nfn code(c: Color) -> Int:\n    match c:\n        Red => 1\n        Green => 2\n";
+        let r4 = typecheck_source(FileId(3), bad_match);
+        let d4 = r4
+            .diagnostics
+            .iter()
+            .find(|d| d.code == codes::E0212_NON_EXHAUSTIVE_MATCH)
+            .expect("E0212");
+        let fixed4 =
+            kolv_diag::apply_edits(bad_match, &d4.fixits[0].edits).expect("apply match arm");
+        assert!(fixed4.contains("Blue => todo()"), "{fixed4}");
+        assert!(
+            typecheck_source(FileId(3), &fixed4).diagnostics.is_empty(),
+            "{:?}",
+            typecheck_source(FileId(3), &fixed4).diagnostics
+        );
+    }
 }

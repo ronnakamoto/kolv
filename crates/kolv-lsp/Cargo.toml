@@ -1,0 +1,27 @@
+[package]
+name = "kolv-lsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kolv-cap.workspace = true
+kolv-db.workspace = true
+kolv-diag.workspace = true
+kolv-explain.workspace = true
+kolv-fmt.workspace = true
+kolv-hir.workspace = true
+kolv-mir.workspace = true
+kolv-span.workspace = true
+kolv-syntax.workspace = true
+kolv-types.workspace = true
+parking_lot.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tower-lsp.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
