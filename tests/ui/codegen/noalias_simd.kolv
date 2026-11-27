@@ -1,0 +1,10 @@
+fn vec_fma(a: in Slice[F64], b: in Slice[F64], c: inout Slice[F64], n: Int):
+    for i in 0..n:
+        c[i] = a[i] * b[i] + c[i]
+
+fn matmul_ikj(a: in Slice[F64], b: in Slice[F64], c: inout Slice[F64], n: Int):
+    for i in 0..n:
+        for k in 0..n:
+            let aik = a[i * n + k]
+            for j in 0..n:
+                c[i * n + j] += aik * b[k * n + j]

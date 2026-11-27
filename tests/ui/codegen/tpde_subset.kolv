@@ -1,0 +1,20 @@
+struct Stats:
+    sum: Int
+    count: Int
+    max_val: Int
+
+enum Tree:
+    Leaf(Int)
+    Node(Tree, Tree)
+
+fn summarize(limit: Int) -> Stats:
+    var acc: Int = 0
+    for i in 0..limit:
+        acc += i
+    return Stats(sum: acc, count: limit, max_val: limit - 1)
+
+@fip
+fn flip_tree(take t: Tree) -> Tree:
+    match t:
+        Leaf(v) => Leaf(v)
+        Node(l, r) => Node(flip_tree(take r), flip_tree(take l))

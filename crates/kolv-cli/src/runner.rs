@@ -6,12 +6,15 @@ use std::path::{Path, PathBuf};
 
 use kolv_cap::check_module_safety;
 use kolv_codegen_cranelift::{JitEngine, JitResult, emit_aot_object};
+use kolv_codegen_llvm::{
+    BackendMode, WasmOptions, WasmTarget, emit_release_artifact, emit_wasm_artifact,
+};
 use kolv_diag::{Diagnostic, DiagnosticRenderer, JsonRenderer, Severity, TerminalRenderer};
 use kolv_explain::{explain_source, render_json as render_explain_json, render_text};
 use kolv_fmt::format_source;
 use kolv_hir::{HirModule, ModuleInterface, lower_source};
 use kolv_ksum::{CguCache, KSUM_ABI_VERSION, build_ksum, stable_hash};
-use kolv_mir::{ExplainStats, ExternalFnSummary, lower_and_optimize_mir_with_summaries};
+use kolv_mir::{ExplainStats, ExternalFnSummary, MirModule, lower_and_optimize_mir_with_summaries};
 use kolv_span::{FileId, SourceMap};
 use kolv_types::typecheck_hir;
 
@@ -168,6 +171,35 @@ pub fn run_explain(file: &Path, fn_filter: Option<&str>, json_mode: bool) -> Cli
     }
 }
 
+/// Build configuration options shared across dev, release, and WebAssembly targets.
+#[derive(Debug, Clone, Copy)]
+pub struct BuildOptions<'a> {
+    pub emit: &'a str,
+    pub cache_dir: Option<&'a Path>,
+    pub explain_cache: bool,
+    pub out_path: Option<&'a Path>,
+    pub release: bool,
+    pub backend: &'a str,
+    pub target: &'a str,
+    pub wasm_stack_switching: bool,
+}
+
+impl Default for BuildOptions<'_> {
+    fn default() -> Self {
+        Self {
+            emit: "ksum",
+            cache_dir: None,
+            explain_cache: false,
+            out_path: None,
+            release: false,
+            backend: "cranelift",
+            target: "host",
+            wasm_stack_switching: false,
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn run_build(
     target: &Path,
     emit: &str,
@@ -175,6 +207,20 @@ pub fn run_build(
     explain_cache: bool,
     out_path: Option<&Path>,
 ) -> CliOutcome {
+    run_build_with_options(
+        target,
+        &BuildOptions {
+            emit,
+            cache_dir,
+            explain_cache,
+            out_path,
+            ..BuildOptions::default()
+        },
+    )
+}
+
+/// Compiles or caches `target` using explicit backend, profile, and WASM options.
+pub fn run_build_with_options(target: &Path, opts: &BuildOptions<'_>) -> CliOutcome {
     let Ok(files) = collect_kolv_files(&[target.to_path_buf()]) else {
         return CliOutcome {
             exit_code: 1,
@@ -182,15 +228,18 @@ pub fn run_build(
             ..CliOutcome::default()
         };
     };
-    let default_cache = if target.is_dir() {
-        target.join(".kolv/cache/host/cranelift")
-    } else {
+    let root_dir = if target.is_dir() {
         target
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(".kolv/cache/host/cranelift")
+    } else {
+        target.parent().unwrap_or_else(|| Path::new("."))
     };
-    let cache = CguCache::new(cache_dir.unwrap_or(&default_cache), 128 * 1024 * 1024);
+    let default_cache = root_dir.join(format!(".kolv/cache/{}/{}", opts.target, opts.backend));
+    let cache = CguCache::new(opts.cache_dir.unwrap_or(&default_cache), 128 * 1024 * 1024);
+    let profile = if opts.release { "release" } else { "dev" };
+    let allow_cache_hit = opts.emit == "ksum"
+        && !opts.release
+        && opts.backend == "cranelift"
+        && opts.target == "host";
 
     let mut sm = SourceMap::new();
     let mut dep_ifaces: Vec<ModuleInterface> = Vec::new();
@@ -222,9 +271,9 @@ pub fn run_build(
         // while dependents depend strictly on exported interface & summary hashes.
         let own_mir_hash = stable_hash(&(&lowered.module.functions.len(), iface_hash, &src));
         let fp =
-            CguCache::compute_cgu_fingerprint(KSUM_ABI_VERSION, "dev", own_mir_hash, &dep_hashes);
+            CguCache::compute_cgu_fingerprint(KSUM_ABI_VERSION, profile, own_mir_hash, &dep_hashes);
         let (cached, trace) = cache.lookup_ksum(&mod_name, fp);
-        if explain_cache {
+        if opts.explain_cache {
             let _ = writeln!(
                 stdout,
                 "[cache] {}: fp={:016x} hit={} ({})",
@@ -232,9 +281,7 @@ pub fn run_build(
             );
         }
 
-        let (summary_hash, ext_added) = if emit == "ksum"
-            && let Some(ksum) = cached
-        {
+        let (summary_hash, ext_added) = if allow_cache_hit && let Some(ksum) = cached {
             let ext = ksum.to_external_summaries();
             let sh = ksum.header.summary_hash;
             (sh, ext)
@@ -248,8 +295,7 @@ pub fn run_build(
                 &dep_summaries,
                 fp,
                 &cache,
-                emit,
-                out_path,
+                opts,
                 &mut stdout,
                 &mut stderr,
                 &mut all_diags,
@@ -284,8 +330,7 @@ fn compile_and_cache_module(
     dep_summaries: &[ExternalFnSummary],
     fp: u64,
     cache: &CguCache,
-    emit: &str,
-    out_path: Option<&Path>,
+    opts: &BuildOptions<'_>,
     stdout: &mut String,
     stderr: &mut String,
     all_diags: &mut Vec<Diagnostic>,
@@ -297,33 +342,7 @@ fn compile_and_cache_module(
         lower_and_optimize_mir_with_summaries(hir, &iface_refs, &types, &safety, dep_summaries);
     let stats = ExplainStats::collect(&mir);
 
-    if emit == "mir" {
-        stdout.push_str(&mir.dump());
-    } else if emit == "clif" || emit == "obj" {
-        match emit_aot_object(mod_name, &mir) {
-            Ok(artifact) => {
-                if emit == "clif" {
-                    stdout.push_str(&artifact.clif_ir);
-                } else {
-                    let obj_dest =
-                        out_path.map_or_else(|| source_path.with_extension("o"), Path::to_path_buf);
-                    if let Err(err) = fs::write(&obj_dest, &artifact.object_bytes) {
-                        let _ = writeln!(stderr, "failed writing {}: {err}", obj_dest.display());
-                    } else {
-                        let _ = writeln!(
-                            stdout,
-                            "emitted {} ({} bytes)",
-                            obj_dest.display(),
-                            artifact.object_bytes.len()
-                        );
-                    }
-                }
-            }
-            Err(err) => {
-                let _ = writeln!(stderr, "cranelift codegen error in {mod_name}: {err}");
-            }
-        }
-    }
+    emit_backend_artifact(source_path, mod_name, &mir, opts, stdout, stderr);
 
     let ksum = build_ksum(mod_name, src, hir, &types, &safety, &mir, &stats);
     let summary_hash = ksum.header.summary_hash;
@@ -336,6 +355,160 @@ fn compile_and_cache_module(
     all_diags.extend(types.diagnostics);
     all_diags.extend(safety.diagnostics);
     (summary_hash, ext)
+}
+
+fn emit_backend_artifact(
+    source_path: &Path,
+    mod_name: &str,
+    mir: &MirModule,
+    opts: &BuildOptions<'_>,
+    stdout: &mut String,
+    stderr: &mut String,
+) {
+    if opts.emit == "mir" {
+        emit_text_output(opts.out_path, &mir.dump(), stdout, stderr);
+    } else if opts.emit == "clif" {
+        match emit_aot_object(mod_name, mir) {
+            Ok(artifact) => emit_text_output(opts.out_path, &artifact.clif_ir, stdout, stderr),
+            Err(err) => {
+                let _ = writeln!(stderr, "cranelift codegen error in {mod_name}: {err}");
+            }
+        }
+    } else if matches!(opts.emit, "wasm" | "wit") || opts.target.starts_with("wasm32") {
+        emit_wasm_target(source_path, mod_name, mir, opts, stdout, stderr);
+    } else if opts.release
+        || matches!(opts.backend, "llvm" | "tpde")
+        || matches!(opts.emit, "llvm-ir" | "bc" | "asm")
+    {
+        emit_llvm_or_tpde_target(source_path, mod_name, mir, opts, stdout, stderr);
+    } else if opts.emit == "obj" {
+        match emit_aot_object(mod_name, mir) {
+            Ok(artifact) => write_binary_output(
+                source_path,
+                opts.out_path,
+                "o",
+                &artifact.object_bytes,
+                stdout,
+                stderr,
+            ),
+            Err(err) => {
+                let _ = writeln!(stderr, "cranelift codegen error in {mod_name}: {err}");
+            }
+        }
+    }
+}
+
+fn emit_wasm_target(
+    source_path: &Path,
+    mod_name: &str,
+    mir: &MirModule,
+    opts: &BuildOptions<'_>,
+    stdout: &mut String,
+    stderr: &mut String,
+) {
+    let target = if opts.target == "wasm32-unknown-unknown" {
+        WasmTarget::CoreWasm32
+    } else {
+        WasmTarget::WasiP2Component
+    };
+    let wasm_opts = WasmOptions {
+        target,
+        stack_switching: opts.wasm_stack_switching,
+    };
+    match emit_wasm_artifact(mod_name, mir, wasm_opts) {
+        Ok(artifact) => {
+            if opts.emit == "wit" {
+                emit_text_output(opts.out_path, &artifact.wit_text, stdout, stderr);
+            } else if opts.emit == "wasm" {
+                write_binary_output(
+                    source_path,
+                    opts.out_path,
+                    "wasm",
+                    &artifact.wasm_bytes,
+                    stdout,
+                    stderr,
+                );
+            }
+        }
+        Err(err) => {
+            let _ = writeln!(stderr, "wasm codegen error in {mod_name}: {err}");
+        }
+    }
+}
+
+fn emit_llvm_or_tpde_target(
+    source_path: &Path,
+    mod_name: &str,
+    mir: &MirModule,
+    opts: &BuildOptions<'_>,
+    stdout: &mut String,
+    stderr: &mut String,
+) {
+    let mode = if opts.backend == "tpde" {
+        BackendMode::TpdeLinux
+    } else {
+        BackendMode::LlvmRelease
+    };
+    let want_bc = opts.emit == "bc";
+    let want_asm = opts.emit == "asm";
+    match emit_release_artifact(mod_name, mir, mode, want_bc, want_asm) {
+        Ok(artifact) => match opts.emit {
+            "llvm-ir" => emit_text_output(opts.out_path, &artifact.llvm_ir, stdout, stderr),
+            "asm" => {
+                if let Some(asm) = &artifact.asm_text {
+                    emit_text_output(opts.out_path, asm, stdout, stderr);
+                }
+            }
+            "bc" => {
+                if let Some(bc) = &artifact.thinlto_bitcode {
+                    write_binary_output(source_path, opts.out_path, "bc", bc, stdout, stderr);
+                }
+            }
+            "obj" => write_binary_output(
+                source_path,
+                opts.out_path,
+                "o",
+                &artifact.object_bytes,
+                stdout,
+                stderr,
+            ),
+            _ => {}
+        },
+        Err(err) => {
+            let _ = writeln!(stderr, "llvm/tpde codegen error in {mod_name}: {err}");
+        }
+    }
+}
+
+fn emit_text_output(out_path: Option<&Path>, text: &str, stdout: &mut String, stderr: &mut String) {
+    if let Some(dest) = out_path {
+        if let Err(err) = fs::write(dest, text) {
+            let _ = writeln!(stderr, "failed writing {}: {err}", dest.display());
+        } else {
+            let _ = writeln!(stdout, "emitted {} ({} bytes)", dest.display(), text.len());
+        }
+    } else {
+        stdout.push_str(text);
+    }
+}
+
+fn write_binary_output(
+    source_path: &Path,
+    out_path: Option<&Path>,
+    default_ext: &str,
+    bytes: &[u8],
+    stdout: &mut String,
+    stderr: &mut String,
+) {
+    let dest = out_path.map_or_else(
+        || source_path.with_extension(default_ext),
+        Path::to_path_buf,
+    );
+    if let Err(err) = fs::write(&dest, bytes) {
+        let _ = writeln!(stderr, "failed writing {}: {err}", dest.display());
+    } else {
+        let _ = writeln!(stdout, "emitted {} ({} bytes)", dest.display(), bytes.len());
+    }
 }
 
 /// JIT-compiles `file` and invokes `fn_name` (defaulting to `"main"`).

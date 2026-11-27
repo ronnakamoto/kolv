@@ -86,12 +86,40 @@ fn cli() -> Command {
 
 fn build_subcommand() -> Command {
     Command::new("build")
-        .about("Lower, verify, and emit Cranelift objects, CLIF IR, MIR, or `.ksum`")
+        .about("Lower, verify, and emit Cranelift, LLVM/ThinLTO, TPDE, or WebAssembly outputs")
         .arg(
             Arg::new("emit")
                 .long("emit")
                 .default_value("ksum")
-                .value_parser(["mir", "ksum", "clif", "obj"]),
+                .value_parser([
+                    "mir", "ksum", "clif", "llvm-ir", "bc", "obj", "asm", "wasm", "wit",
+                ]),
+        )
+        .arg(
+            Arg::new("release")
+                .long("release")
+                .action(ArgAction::SetTrue)
+                .help("Compile with the LLVM -O3 release pipeline"),
+        )
+        .arg(
+            Arg::new("backend")
+                .long("backend")
+                .default_value("cranelift")
+                .value_parser(["cranelift", "llvm", "tpde"])
+                .help("Select native codegen backend"),
+        )
+        .arg(
+            Arg::new("target")
+                .long("target")
+                .default_value("host")
+                .value_parser(["host", "wasm32-unknown-unknown", "wasm32-wasip2"])
+                .help("Target triple for native or WebAssembly compilation"),
+        )
+        .arg(
+            Arg::new("wasm-stack-switching")
+                .long("wasm-stack-switching")
+                .action(ArgAction::SetTrue)
+                .help("Emit WebAssembly stack-switching metadata for delimited continuations"),
         )
         .arg(
             Arg::new("out")
@@ -150,10 +178,19 @@ fn main() -> ExitCode {
             let path = m
                 .get_one::<PathBuf>("path")
                 .map_or_else(|| std::path::Path::new("."), PathBuf::as_path);
-            let emit = m.get_one::<String>("emit").map_or("ksum", String::as_str);
-            let out_path = m.get_one::<PathBuf>("out").map(PathBuf::as_path);
-            let cache_dir = m.get_one::<PathBuf>("cache-dir").map(PathBuf::as_path);
-            runner::run_build(path, emit, cache_dir, m.get_flag("explain-cache"), out_path)
+            let opts = runner::BuildOptions {
+                emit: m.get_one::<String>("emit").map_or("ksum", String::as_str),
+                cache_dir: m.get_one::<PathBuf>("cache-dir").map(PathBuf::as_path),
+                explain_cache: m.get_flag("explain-cache"),
+                out_path: m.get_one::<PathBuf>("out").map(PathBuf::as_path),
+                release: m.get_flag("release"),
+                backend: m
+                    .get_one::<String>("backend")
+                    .map_or("cranelift", String::as_str),
+                target: m.get_one::<String>("target").map_or("host", String::as_str),
+                wasm_stack_switching: m.get_flag("wasm-stack-switching"),
+            };
+            runner::run_build_with_options(path, &opts)
         }
         Some(("run", m)) => {
             let file = m
@@ -271,9 +308,34 @@ mod tests {
     #[test]
     fn clap_parser_accepts_all_subcommands() {
         let m = super::cli()
-            .try_get_matches_from(["kolv", "build", "--emit=obj", "-o", "out.o", "src"])
+            .try_get_matches_from([
+                "kolv",
+                "build",
+                "--release",
+                "--backend=llvm",
+                "--target=wasm32-wasip2",
+                "--wasm-stack-switching",
+                "--emit=wasm",
+                "-o",
+                "out.wasm",
+                "src",
+            ])
             .expect("parse build");
         assert_eq!(m.subcommand_name(), Some("build"));
+        let tpde = super::cli()
+            .try_get_matches_from(["kolv", "build", "--backend=tpde", "--emit=llvm-ir", "src"])
+            .expect("parse tpde build");
+        assert_eq!(tpde.subcommand_name(), Some("build"));
+        for emit_flag in ["llvm-ir", "bc", "asm", "wit"] {
+            let parsed = super::cli()
+                .try_get_matches_from(["kolv", "build", "--emit", emit_flag, "src"])
+                .expect("parse emit");
+            assert_eq!(parsed.subcommand_name(), Some("build"));
+        }
+        let core_wasm = super::cli()
+            .try_get_matches_from(["kolv", "build", "--target=wasm32-unknown-unknown", "src"])
+            .expect("parse core wasm target");
+        assert_eq!(core_wasm.subcommand_name(), Some("build"));
         let r = super::cli()
             .try_get_matches_from(["kolv", "run", "main.kolv"])
             .expect("parse run");
@@ -283,5 +345,130 @@ mod tests {
             .expect("parse repl");
         assert_eq!(repl.subcommand_name(), Some("repl"));
         let _ = PathBuf::from(".");
+    }
+
+    fn setup_codegen_test_dir(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("kolv_cli_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let file = root.join("sample.kolv");
+        let cache_dir = root.join("cache");
+        std::fs::write(
+            &file,
+            concat!(
+                "fn vec_fma(a: in Slice[F64], b: in Slice[F64], c: inout Slice[F64], n: Int):\n",
+                "    for i in 0..n:\n",
+                "        c[i] = a[i] * b[i] + c[i]\n\n",
+                "fn add(a: Int, b: Int) -> Int:\n",
+                "    return a + b\n",
+            ),
+        )
+        .expect("write");
+        (root, file, cache_dir)
+    }
+
+    #[test]
+    fn build_with_release_llvm_options() {
+        let (root, file, cache_dir) = setup_codegen_test_dir("llvm_release");
+
+        let llvm_ir = runner::run_build_with_options(
+            &file,
+            &runner::BuildOptions {
+                emit: "llvm-ir",
+                cache_dir: Some(&cache_dir),
+                release: true,
+                ..runner::BuildOptions::default()
+            },
+        );
+        assert_eq!(llvm_ir.exit_code, 0, "{}", llvm_ir.stderr);
+        assert!(llvm_ir.stdout.contains("define "), "{}", llvm_ir.stdout);
+        assert!(
+            llvm_ir.stdout.contains("readonly nofree"),
+            "{}",
+            llvm_ir.stdout
+        );
+
+        let bc_path = root.join("sample.bc");
+        let bc = runner::run_build_with_options(
+            &file,
+            &runner::BuildOptions {
+                emit: "bc",
+                cache_dir: Some(&cache_dir),
+                out_path: Some(&bc_path),
+                release: true,
+                ..runner::BuildOptions::default()
+            },
+        );
+        assert_eq!(bc.exit_code, 0, "{}", bc.stderr);
+        assert!(bc_path.exists());
+        assert_ne!(std::fs::metadata(&bc_path).expect("bc meta").len(), 0);
+
+        let asm = runner::run_build_with_options(
+            &file,
+            &runner::BuildOptions {
+                emit: "asm",
+                cache_dir: Some(&cache_dir),
+                release: true,
+                ..runner::BuildOptions::default()
+            },
+        );
+        assert_eq!(asm.exit_code, 0, "{}", asm.stderr);
+        assert_ne!(asm.stdout.trim(), "");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_with_wasm_and_tpde_options() {
+        let (root, file, cache_dir) = setup_codegen_test_dir("wasm_tpde");
+
+        let wasm_path = root.join("sample.wasm");
+        let wasm = runner::run_build_with_options(
+            &file,
+            &runner::BuildOptions {
+                emit: "wasm",
+                cache_dir: Some(&cache_dir),
+                out_path: Some(&wasm_path),
+                target: "wasm32-wasip2",
+                wasm_stack_switching: true,
+                ..runner::BuildOptions::default()
+            },
+        );
+        assert_eq!(wasm.exit_code, 0, "{}", wasm.stderr);
+        let wasm_bytes = std::fs::read(&wasm_path).expect("read wasm");
+        assert!(wasm_bytes.starts_with(b"\0asm"), "invalid wasm header");
+
+        let wit = runner::run_build_with_options(
+            &file,
+            &runner::BuildOptions {
+                emit: "wit",
+                cache_dir: Some(&cache_dir),
+                target: "wasm32-wasip2",
+                ..runner::BuildOptions::default()
+            },
+        );
+        assert_eq!(wit.exit_code, 0, "{}", wit.stderr);
+        assert!(wit.stdout.contains("package kolv:"), "{}", wit.stdout);
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let tpde = runner::run_build_with_options(
+                &file,
+                &runner::BuildOptions {
+                    emit: "obj",
+                    cache_dir: Some(&cache_dir),
+                    backend: "tpde",
+                    ..runner::BuildOptions::default()
+                },
+            );
+            assert_eq!(tpde.exit_code, 1);
+            assert!(
+                tpde.stderr.contains("--backend=tpde") || tpde.stderr.contains("Linux ELF"),
+                "{}",
+                tpde.stderr
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

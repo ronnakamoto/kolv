@@ -1,0 +1,13 @@
+fn add(a: Int, b: Int) -> Int:
+    return a + b
+
+fn fib(n: Int) -> Int:
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+fn sum_squares(n: Int) -> Int:
+    var acc: Int = 0
+    for i in 1..n:
+        acc += i * i
+    return acc
