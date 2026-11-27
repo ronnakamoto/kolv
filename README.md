@@ -20,7 +20,10 @@ A statically typed, AOT-compiled programming language built on Mutable Value Sem
 - `crates/kolv-lsp` — Incremental LSP server (`kolv lsp`) backed by `kolv-db` with quick-fixes, explain hovers, and inlay hints.
 - `crates/kolv-cli` — Unified compiler CLI (`kolv run`, `repl`, `build`, `check`, `fmt`, `explain`, `lsp`, `clean`, `test`).
 - `editors/vscode/` — Thin VS Code extension with TextMate grammar and LSP integration.
-- `benchmarks/compile_scale/` — Synthetic multi-module workspace generator and incremental compile benchmark harness.
+- `benchmarks/shootout/` — Rules-aligned Computer Language Benchmarks Game corpus (`nbody`, `fannkuch_redux`, `binary_trees`, `spectral_norm`, `k_nucleotide`, `mandelbrot`).
+- `benchmarks/adversarial/` — Ownership, memory, and latency adversarial benchmarks (`rc_contention`, `deep_graph_arena`, `ast_rewrite_fip`).
+- `benchmarks/compile_scale/` — Synthetic multi-module workspace generator and 100k LOC incremental compile benchmark harness.
+- `benchmarks/run_m2.py` — Reproducible M2 benchmark and gate verifier (`kolv` ThinLTO vs C `-O3` vs Rust `-O3`).
 - `tests/lsp_e2e/` — JSON-RPC stdio end-to-end LSP tests and incremental latency benchmark.
 - `tests/m1_stress/` — Native execution, COW, Arena, `@fip` TRMC/reuse, parallel `Capsule`, and zero-copy C FFI stress suite.
 - `tests/ui/codegen/` — LLVM `noalias`/SIMD auto-vectorization, TPDE-legal IR subset, and WASM Component fixtures.
@@ -34,6 +37,7 @@ A statically typed, AOT-compiled programming language built on Mutable Value Sem
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+python3 benchmarks/run_m2.py --verify-outputs --iterations 10 --gate-check
 ```
 
 ## License

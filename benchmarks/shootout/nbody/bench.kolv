@@ -1,0 +1,86 @@
+fn kolv_nbody_offset_momentum(
+    vx: inout Slice[F64],
+    vy: inout Slice[F64],
+    vz: inout Slice[F64],
+    mass: in Slice[F64],
+):
+    let solar_mass = 39.47841760435743
+    var px: F64 = 0.0
+    var py: F64 = 0.0
+    var pz: F64 = 0.0
+    for i in 0..5:
+        px += vx[i] * mass[i]
+        py += vy[i] * mass[i]
+        pz += vz[i] * mass[i]
+    vx[0] = (0.0 - px) / solar_mass
+    vy[0] = (0.0 - py) / solar_mass
+    vz[0] = (0.0 - pz) / solar_mass
+
+fn kolv_nbody_energy(
+    x: in Slice[F64],
+    y: in Slice[F64],
+    z: in Slice[F64],
+    vx: in Slice[F64],
+    vy: in Slice[F64],
+    vz: in Slice[F64],
+    mass: in Slice[F64],
+) -> F64:
+    var e: F64 = 0.0
+    for i in 0..5:
+        let vxi = vx[i]
+        let vyi = vy[i]
+        let vzi = vz[i]
+        e += 0.5 * mass[i] * (vxi * vxi + vyi * vyi + vzi * vzi)
+        var j: Int = i + 1
+        while j < 5:
+            let dx = x[i] - x[j]
+            let dy = y[i] - y[j]
+            let dz = z[i] - z[j]
+            let dist = sqrt(dx * dx + dy * dy + dz * dz)
+            e -= (mass[i] * mass[j]) / dist
+            j += 1
+    return e
+
+fn kolv_nbody_advance(
+    steps: Int,
+    dt: F64,
+    x: inout Slice[F64],
+    y: inout Slice[F64],
+    z: inout Slice[F64],
+    vx: inout Slice[F64],
+    vy: inout Slice[F64],
+    vz: inout Slice[F64],
+    mass: in Slice[F64],
+):
+    for _step in 0..steps:
+        for i in 0..5:
+            let xi = x[i]
+            let yi = y[i]
+            let zi = z[i]
+            let mi = mass[i]
+            var vxi: F64 = vx[i]
+            var vyi: F64 = vy[i]
+            var vzi: F64 = vz[i]
+            var j: Int = i + 1
+            while j < 5:
+                let dx = xi - x[j]
+                let dy = yi - y[j]
+                let dz = zi - z[j]
+                let d2 = dx * dx + dy * dy + dz * dz
+                let dist = sqrt(d2)
+                let mag = dt / (d2 * dist)
+                let mj = mass[j]
+                vxi -= dx * mj * mag
+                vyi -= dy * mj * mag
+                vzi -= dz * mj * mag
+                vx[j] = vx[j] + dx * mi * mag
+                vy[j] = vy[j] + dy * mi * mag
+                vz[j] = vz[j] + dz * mi * mag
+                j += 1
+            vx[i] = vxi
+            vy[i] = vyi
+            vz[i] = vzi
+        for i in 0..5:
+            x[i] = x[i] + dt * vx[i]
+            y[i] = y[i] + dt * vy[i]
+            z[i] = z[i] + dt * vz[i]

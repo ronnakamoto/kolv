@@ -1,0 +1,50 @@
+fn kolv_mandelbrot_rows(n: Int, start_y: Int, end_y: Int, out: inout Slice[U8]):
+    let row_bytes = (n + 7) / 8
+    let inv_n = 2.0 / n.to_f64()
+    var y: Int = start_y
+    while y < end_y:
+        let ci = y.to_f64() * inv_n - 1.0
+        var byte_acc: Int = 0
+        var bit_num: Int = 0
+        var byte_idx: Int = y * row_bytes
+        for x in 0..n:
+            let cr = x.to_f64() * inv_n - 1.5
+            var zr: F64 = 0.0
+            var zi: F64 = 0.0
+            var tr: F64 = 0.0
+            var ti: F64 = 0.0
+            var iter: Int = 0
+            while iter < 50:
+                if tr + ti > 4.0:
+                    break
+                zi = 2.0 * zr * zi + ci
+                zr = tr - ti + cr
+                tr = zr * zr
+                ti = zi * zi
+                iter += 1
+            byte_acc = bit_shl(byte_acc, 1)
+            if tr + ti <= 4.0:
+                byte_acc = bit_or(byte_acc, 1)
+            bit_num += 1
+            if bit_num == 8:
+                out[byte_idx] = byte_acc.to_u8()
+                byte_idx += 1
+                byte_acc = 0
+                bit_num = 0
+        if bit_num > 0:
+            out[byte_idx] = bit_shl(byte_acc, 8 - bit_num).to_u8()
+        y += 1
+
+fn kolv_pbm_digest(out: in Slice[U8], total_bytes: Int) -> Int:
+    var h: Int = 0
+    for i in 0..total_bytes:
+        h = (h * 131 + out[i].to_int()) % 2147483647
+    return h
+
+fn kolv_pbm_ones(out: in Slice[U8], total_bytes: Int) -> Int:
+    var ones: Int = 0
+    for i in 0..total_bytes:
+        let v = out[i].to_int()
+        for b in 0..8:
+            ones += bit_and(bit_shr(v, b), 1)
+    return ones

@@ -1,5 +1,6 @@
 /target
 /proofs/.lake
+.kolv/
 *.profraw
 *.profdata
 *.whl

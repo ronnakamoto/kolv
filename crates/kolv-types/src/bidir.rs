@@ -181,13 +181,49 @@ impl<'a> TypeChecker<'a> {
             );
         }
 
-        // Core utility functions / placeholders (todo!, parallel, File).
+        // Core utility functions / placeholders (todo!, parallel, File, math/bitwise intrinsics).
+        self.register_intrinsics();
+    }
+
+    fn register_intrinsics(&mut self) {
         self.fn_sigs.insert(
             "todo".to_owned(),
             FnSig {
                 generic_params: vec!["T".to_owned()],
                 params: Vec::new(),
                 ret: Ty::Param("T".to_owned()),
+                is_fip: false,
+            },
+        );
+        self.fn_sigs.insert(
+            "sqrt".to_owned(),
+            FnSig {
+                generic_params: Vec::new(),
+                params: vec![("x".to_owned(), PassMode::In, Ty::F64)],
+                ret: Ty::F64,
+                is_fip: true,
+            },
+        );
+        for bw in ["bit_shl", "bit_shr", "bit_and", "bit_or", "bit_xor"] {
+            self.fn_sigs.insert(
+                bw.to_owned(),
+                FnSig {
+                    generic_params: Vec::new(),
+                    params: vec![
+                        ("a".to_owned(), PassMode::In, Ty::Int),
+                        ("b".to_owned(), PassMode::In, Ty::Int),
+                    ],
+                    ret: Ty::Int,
+                    is_fip: true,
+                },
+            );
+        }
+        self.fn_sigs.insert(
+            "free_cell".to_owned(),
+            FnSig {
+                generic_params: vec!["T".to_owned()],
+                params: vec![("x".to_owned(), PassMode::Take, Ty::Param("T".to_owned()))],
+                ret: Ty::Unit,
                 is_fip: false,
             },
         );
@@ -1163,11 +1199,12 @@ impl<'a> TypeChecker<'a> {
         let resolved = self.table.resolve(base_ty);
         if resolved.is_numeric() {
             let conv = match method {
-                "to_f64" => Some(Ty::F64),
+                "to_f64" | "sqrt" => Some(Ty::F64),
                 "to_f32" => Some(Ty::F32),
                 "to_int" | "to_i64" => Some(Ty::Int),
                 "to_i32" => Some(Ty::I32),
                 "to_u64" => Some(Ty::U64),
+                "to_u8" => Some(Ty::U8),
                 _ => None,
             };
             if conv.is_some() {

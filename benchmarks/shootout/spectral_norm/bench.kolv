@@ -1,0 +1,32 @@
+fn eval_a(i: Int, j: Int) -> F64:
+    let ij = i + j
+    let denom = ((ij * (ij + 1)) / 2 + i + 1).to_f64()
+    return 1.0 / denom
+
+fn kolv_spectral_av(n: Int, start_i: Int, end_i: Int, v: in Slice[F64], out: inout Slice[F64]):
+    var i: Int = start_i
+    while i < end_i:
+        var sum: F64 = 0.0
+        for j in 0..n:
+            sum += eval_a(i, j) * v[j]
+        out[i] = sum
+        i += 1
+
+fn kolv_spectral_atv(n: Int, start_i: Int, end_i: Int, v: in Slice[F64], out: inout Slice[F64]):
+    var i: Int = start_i
+    while i < end_i:
+        var sum: F64 = 0.0
+        for j in 0..n:
+            sum += eval_a(j, i) * v[j]
+        out[i] = sum
+        i += 1
+
+fn kolv_spectral_norm_reduce(n: Int, u: in Slice[F64], v: in Slice[F64]) -> F64:
+    var v_bv: F64 = 0.0
+    var vv: F64 = 0.0
+    for i in 0..n:
+        let ui = u[i]
+        let vi = v[i]
+        v_bv += ui * vi
+        vv += vi * vi
+    return sqrt(v_bv / vv)

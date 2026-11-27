@@ -1,0 +1,155 @@
+fn kolv_graph_init(n: Int, edge0: inout Slice[Int], edge1: inout Slice[Int]):
+    for u in 0..n:
+        let pos = u % 100000
+        if pos < 99999:
+            edge0[u] = u + 1
+        else:
+            edge0[u] = u
+        if (u % 50) == 0:
+            if pos >= 37:
+                edge1[u] = u - 37
+            else:
+                edge1[u] = u
+        elif (u % 1000) == 500:
+            if pos >= 400:
+                edge1[u] = u - 400
+            else:
+                edge1[u] = u
+        else:
+            edge1[u] = u
+
+fn kolv_pagerank_passes(
+    n: Int,
+    passes: Int,
+    edge0: in Slice[Int],
+    edge1: in Slice[Int],
+    pr_cur: inout Slice[F64],
+    pr_next: inout Slice[F64],
+) -> F64:
+    let init_val = 1.0 / n.to_f64()
+    let base = 0.15 / n.to_f64()
+    for i in 0..n:
+        pr_cur[i] = init_val
+
+    for _p in 0..passes:
+        for i in 0..n:
+            pr_next[i] = base
+        for u in 0..n:
+            let contrib = 0.425 * pr_cur[u]
+            let v0 = edge0[u]
+            let v1 = edge1[u]
+            pr_next[v0] = pr_next[v0] + contrib
+            pr_next[v1] = pr_next[v1] + contrib
+        for i in 0..n:
+            pr_cur[i] = pr_next[i]
+
+    var sum: F64 = 0.0
+    for i in 0..n:
+        sum += pr_cur[i]
+    return sum
+
+fn kolv_tarjan_scc(
+    n: Int,
+    edge0: in Slice[Int],
+    edge1: in Slice[Int],
+    idx: inout Slice[Int],
+    low: inout Slice[Int],
+    on_stack: inout Slice[Int],
+    dfs_u: inout Slice[Int],
+    dfs_state: inout Slice[Int],
+    scc_stack: inout Slice[Int],
+    out_stats: inout Slice[Int],
+):
+    for i in 0..n:
+        idx[i] = -1
+        low[i] = 0
+        on_stack[i] = 0
+
+    var timer: Int = 0
+    var scc_count: Int = 0
+    var max_scc: Int = 0
+    var scc_sp: Int = 0
+    var dfs_sp: Int = 0
+
+    for root in 0..n:
+        if idx[root] != -1:
+            continue
+
+        idx[root] = timer
+        low[root] = timer
+        timer += 1
+        on_stack[root] = 1
+        scc_stack[scc_sp] = root
+        scc_sp += 1
+        dfs_u[0] = root
+        dfs_state[0] = 0
+        dfs_sp = 1
+
+        while dfs_sp > 0:
+            let top = dfs_sp - 1
+            let u = dfs_u[top]
+            let st = dfs_state[top]
+
+            if st == 0:
+                let v0 = edge0[u]
+                if idx[v0] == -1:
+                    dfs_state[top] = 1
+                    idx[v0] = timer
+                    low[v0] = timer
+                    timer += 1
+                    on_stack[v0] = 1
+                    scc_stack[scc_sp] = v0
+                    scc_sp += 1
+                    dfs_u[dfs_sp] = v0
+                    dfs_state[dfs_sp] = 0
+                    dfs_sp += 1
+                else:
+                    if on_stack[v0] != 0:
+                        if idx[v0] < low[u]:
+                            low[u] = idx[v0]
+                    dfs_state[top] = 2
+            elif st == 1:
+                let v0 = edge0[u]
+                if low[v0] < low[u]:
+                    low[u] = low[v0]
+                dfs_state[top] = 2
+            elif st == 2:
+                let v1 = edge1[u]
+                if idx[v1] == -1:
+                    dfs_state[top] = 3
+                    idx[v1] = timer
+                    low[v1] = timer
+                    timer += 1
+                    on_stack[v1] = 1
+                    scc_stack[scc_sp] = v1
+                    scc_sp += 1
+                    dfs_u[dfs_sp] = v1
+                    dfs_state[dfs_sp] = 0
+                    dfs_sp += 1
+                else:
+                    if on_stack[v1] != 0:
+                        if idx[v1] < low[u]:
+                            low[u] = idx[v1]
+                    dfs_state[top] = 4
+            elif st == 3:
+                let v1 = edge1[u]
+                if low[v1] < low[u]:
+                    low[u] = low[v1]
+                dfs_state[top] = 4
+            else:
+                if low[u] == idx[u]:
+                    var comp_size: Int = 0
+                    while true:
+                        scc_sp -= 1
+                        let w = scc_stack[scc_sp]
+                        on_stack[w] = 0
+                        comp_size += 1
+                        if w == u:
+                            break
+                    scc_count += 1
+                    if comp_size > max_scc:
+                        max_scc = comp_size
+                dfs_sp -= 1
+
+    out_stats[0] = scc_count
+    out_stats[1] = max_scc

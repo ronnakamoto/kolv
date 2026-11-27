@@ -18,6 +18,13 @@ use crate::attributes::{
 
 const IMMORTAL_HEADER_BITS: i64 = (3_u64 << 62 | 1).cast_signed();
 
+#[derive(Debug)]
+enum IntrinsicResult {
+    NotIntrinsic,
+    Void,
+    Value(String, LlvmTy),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum RuntimeSym {
     KolvAlloc,
@@ -32,6 +39,7 @@ enum RuntimeSym {
     KolvHandlerPush,
     KolvHandlerPop,
     LlvmTrap,
+    LlvmSqrtF64,
 }
 
 impl RuntimeSym {
@@ -51,6 +59,9 @@ impl RuntimeSym {
             Self::KolvHandlerPush => "declare void @kolv_handler_push(i64, ptr)",
             Self::KolvHandlerPop => "declare i1 @kolv_handler_pop(i64)",
             Self::LlvmTrap => "declare void @llvm.trap() cold noreturn nounwind",
+            Self::LlvmSqrtF64 => {
+                "declare double @llvm.sqrt.f64(double) nounwind speculatable willreturn"
+            }
         }
     }
 }
@@ -360,8 +371,9 @@ impl<'a> FnEmitter<'a> {
             }
             other => self.emit_heap_call_and_runtime(other, &inst.ty)?,
         };
-        if let (Some(vid), Some(val_pair)) = (inst.result, res) {
-            self.values.insert(vid, val_pair);
+        if let Some(vid) = inst.result {
+            self.values
+                .insert(vid, res.unwrap_or_else(|| ("0".to_owned(), LlvmTy::I64)));
         }
         Ok(())
     }
@@ -801,19 +813,28 @@ impl<'a> FnEmitter<'a> {
         match stride {
             1 => {
                 let raw = self.fresh_tmp();
-                let _ = writeln!(self.out, "  {raw} = load i8, ptr {elem_addr}, align 1");
+                let _ = writeln!(
+                    self.out,
+                    "  {raw} = load i8, ptr {elem_addr}, align 1, !tbaa !2"
+                );
                 let _ = writeln!(self.out, "  {dst} = zext i8 {raw} to i64");
                 Ok((dst, LlvmTy::I64))
             }
             2 => {
                 let raw = self.fresh_tmp();
-                let _ = writeln!(self.out, "  {raw} = load i16, ptr {elem_addr}, align 2");
+                let _ = writeln!(
+                    self.out,
+                    "  {raw} = load i16, ptr {elem_addr}, align 2, !tbaa !2"
+                );
                 let _ = writeln!(self.out, "  {dst} = zext i16 {raw} to i64");
                 Ok((dst, LlvmTy::I64))
             }
             4 if elem_ir != LlvmTy::F32 => {
                 let raw = self.fresh_tmp();
-                let _ = writeln!(self.out, "  {raw} = load i32, ptr {elem_addr}, align 4");
+                let _ = writeln!(
+                    self.out,
+                    "  {raw} = load i32, ptr {elem_addr}, align 4, !tbaa !2"
+                );
                 let _ = writeln!(self.out, "  {dst} = zext i32 {raw} to i64");
                 Ok((dst, LlvmTy::I64))
             }
@@ -859,19 +880,28 @@ impl<'a> FnEmitter<'a> {
                     let vi = self.coerce(v, vt, LlvmTy::I64);
                     let r = self.fresh_tmp();
                     let _ = writeln!(self.out, "  {r} = trunc i64 {vi} to i8");
-                    let _ = writeln!(self.out, "  store i8 {r}, ptr {elem_addr}, align 1");
+                    let _ = writeln!(
+                        self.out,
+                        "  store i8 {r}, ptr {elem_addr}, align 1, !tbaa !2"
+                    );
                 }
                 2 => {
                     let vi = self.coerce(v, vt, LlvmTy::I64);
                     let r = self.fresh_tmp();
                     let _ = writeln!(self.out, "  {r} = trunc i64 {vi} to i16");
-                    let _ = writeln!(self.out, "  store i16 {r}, ptr {elem_addr}, align 2");
+                    let _ = writeln!(
+                        self.out,
+                        "  store i16 {r}, ptr {elem_addr}, align 2, !tbaa !2"
+                    );
                 }
                 4 if vt != LlvmTy::F32 => {
                     let vi = self.coerce(v, vt, LlvmTy::I64);
                     let r = self.fresh_tmp();
                     let _ = writeln!(self.out, "  {r} = trunc i64 {vi} to i32");
-                    let _ = writeln!(self.out, "  store i32 {r}, ptr {elem_addr}, align 4");
+                    let _ = writeln!(
+                        self.out,
+                        "  store i32 {r}, ptr {elem_addr}, align 4, !tbaa !2"
+                    );
                 }
                 _ => {
                     let _ = writeln!(
@@ -1192,13 +1222,10 @@ impl<'a> FnEmitter<'a> {
         args: &[(kolv_mir::ParamOwnership, ValueId)],
         ret_ty: &Ty,
     ) -> Result<Option<(String, LlvmTy)>, LlvmCodegenError> {
-        if callee == "method::len"
-            && let Some((_, recv)) = args.first()
-        {
-            let (rv, rt) = self.val(*recv)?;
-            let buf = self.coerce(rv, rt, LlvmTy::Ptr);
-            let (_, len) = self.emit_buf_ptr_len(&buf);
-            return Ok(Some((len, LlvmTy::I64)));
+        match self.emit_intrinsic_call(callee, args)? {
+            IntrinsicResult::Value(v, ty) => return Ok(Some((v, ty))),
+            IntrinsicResult::Void => return Ok(None),
+            IntrinsicResult::NotIntrinsic => {}
         }
 
         if let Some(target_fn) = self.local_fns.get(callee) {
@@ -1243,6 +1270,132 @@ impl<'a> FnEmitter<'a> {
             let rty = llvm_ty_for(ret_ty);
             Ok(Some((zero_lit(rty).to_owned(), rty)))
         }
+    }
+
+    fn emit_numeric_cast_intrinsic(
+        &mut self,
+        callee: &str,
+        recv: ValueId,
+    ) -> Result<(String, LlvmTy), LlvmCodegenError> {
+        if matches!(
+            callee,
+            "method::to_int" | "method::to_i64" | "method::to_u8"
+        ) {
+            let (rv, rt) = self.val(recv)?;
+            if rt == LlvmTy::I64 {
+                return Ok((rv, LlvmTy::I64));
+            }
+            let dst = self.fresh_tmp();
+            let src_ir = if rt == LlvmTy::F32 { "float" } else { "double" };
+            let _ = writeln!(self.out, "  {dst} = fptosi {src_ir} {rv} to i64");
+            return Ok((dst, LlvmTy::I64));
+        }
+
+        let target_ty = if callee == "method::to_f32" {
+            LlvmTy::F32
+        } else {
+            LlvmTy::F64
+        };
+        let (rv, rt) = self.val(recv)?;
+        if rt == target_ty {
+            return Ok((rv, target_ty));
+        }
+        let dst = self.fresh_tmp();
+        match (rt, target_ty) {
+            (LlvmTy::F32, LlvmTy::F64) => {
+                let _ = writeln!(self.out, "  {dst} = fpext float {rv} to double");
+            }
+            (LlvmTy::F64, LlvmTy::F32) => {
+                let _ = writeln!(self.out, "  {dst} = fptrunc double {rv} to float");
+            }
+            _ => {
+                let iv = self.coerce(rv, rt, LlvmTy::I64);
+                let _ = writeln!(
+                    self.out,
+                    "  {dst} = sitofp i64 {iv} to {}",
+                    target_ty.as_value_ir()
+                );
+            }
+        }
+        Ok((dst, target_ty))
+    }
+
+    fn emit_intrinsic_call(
+        &mut self,
+        callee: &str,
+        args: &[(kolv_mir::ParamOwnership, ValueId)],
+    ) -> Result<IntrinsicResult, LlvmCodegenError> {
+        if callee == "method::len"
+            && let Some((_, recv)) = args.first()
+        {
+            let (rv, rt) = self.val(*recv)?;
+            let buf = self.coerce(rv, rt, LlvmTy::Ptr);
+            let (_, len) = self.emit_buf_ptr_len(&buf);
+            return Ok(IntrinsicResult::Value(len, LlvmTy::I64));
+        }
+
+        if matches!(callee, "sqrt" | "method::sqrt")
+            && let Some((_, arg)) = args.first()
+        {
+            let (v, vt) = self.val(*arg)?;
+            let fv = self.coerce(v, vt, LlvmTy::F64);
+            self.used_syms.insert(RuntimeSym::LlvmSqrtF64);
+            let dst = self.fresh_tmp();
+            let _ = writeln!(
+                self.out,
+                "  {dst} = call double @llvm.sqrt.f64(double {fv})"
+            );
+            return Ok(IntrinsicResult::Value(dst, LlvmTy::F64));
+        }
+
+        if matches!(
+            callee,
+            "method::to_f64"
+                | "method::to_f32"
+                | "method::to_int"
+                | "method::to_i64"
+                | "method::to_u8"
+        ) && let Some((_, recv)) = args.first()
+        {
+            let (dst, ty) = self.emit_numeric_cast_intrinsic(callee, *recv)?;
+            return Ok(IntrinsicResult::Value(dst, ty));
+        }
+
+        let bit_op = match callee {
+            "bit_shl" => Some("shl"),
+            "bit_shr" => Some("lshr"),
+            "bit_and" => Some("and"),
+            "bit_or" => Some("or"),
+            "bit_xor" => Some("xor"),
+            _ => None,
+        };
+        if let Some(op) = bit_op
+            && let (Some((_, lhs_id)), Some((_, rhs_id))) = (args.first(), args.get(1))
+        {
+            let (lv, lt) = self.val(*lhs_id)?;
+            let (rv, rt) = self.val(*rhs_id)?;
+            let li = self.coerce(lv, lt, LlvmTy::I64);
+            let ri = self.coerce(rv, rt, LlvmTy::I64);
+            let dst = self.fresh_tmp();
+            let _ = writeln!(self.out, "  {dst} = {op} i64 {li}, {ri}");
+            return Ok(IntrinsicResult::Value(dst, LlvmTy::I64));
+        }
+
+        if callee == "free_cell"
+            && let Some((_, arg_id)) = args.first()
+        {
+            let (av, at) = self.val(*arg_id)?;
+            let ptr = self.coerce(av, at, LlvmTy::Ptr);
+            let cell_size = self.layouts.enum_size_for_ty(self.f.value_ty(*arg_id));
+            self.used_syms.insert(RuntimeSym::KolvFree);
+            let _ = writeln!(
+                self.out,
+                "  call void @kolv_free(ptr {ptr}, i64 {cell_size}, i64 8)"
+            );
+            return Ok(IntrinsicResult::Void);
+        }
+
+        Ok(IntrinsicResult::NotIntrinsic)
     }
 
     fn emit_call_dyn(

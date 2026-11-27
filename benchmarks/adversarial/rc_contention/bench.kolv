@@ -1,0 +1,12 @@
+fn kolv_rc_read_chunk(data: in Slice[Int], start: Int, count: Int) -> Int:
+    var acc: Int = 0
+    for i in 0..count:
+        acc += data[start + i]
+    return acc
+
+fn kolv_rc_capsule_update(state: inout Slice[Int], tid: Int, step: Int) -> Int:
+    let prev = state[tid]
+    let next = (prev * 131 + step * 17 + tid + 1) % 1000000007
+    state[tid] = next
+    state[8] = (state[8] + next) % 1000000007
+    return next

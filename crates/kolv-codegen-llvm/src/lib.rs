@@ -18,7 +18,7 @@ use thiserror::Error;
 pub use lower::emit_llvm_ir;
 pub use release::{
     BackendMode, ReleaseArtifact, compile_llvm_ir_to_asm, compile_llvm_ir_to_object,
-    emit_release_artifact, link_thinlto_objects,
+    emit_release_artifact, emit_thinlto_bitcode_only, link_thinlto_objects,
 };
 pub use tpde_check::{TpdeViolation, tpde_subset_check};
 pub use wasm::{WasmArtifact, WasmOptions, WasmTarget, emit_wasm_artifact};
@@ -293,5 +293,32 @@ mod tests {
             comp.wit_text
                 .contains("export sum-squares: func(n: s64) -> s64;")
         );
+    }
+
+    #[test]
+    fn intrinsics_compile_and_pass_tpde_check() {
+        let src = concat!(
+            "enum Cell:\n",
+            "    Empty\n",
+            "    Pair(Cell, Cell)\n\n",
+            "fn compute(n: Int, mask: Int) -> F64:\n",
+            "    let shifted = bit_shl(n, 2)\n",
+            "    let masked = bit_and(bit_or(shifted, 1), mask)\n",
+            "    let f = masked.to_f64()\n",
+            "    let r = sqrt(f)\n",
+            "    let back = r.to_int()\n",
+            "    return back.to_f64() + r\n\n",
+            "fn drop_pair(take c: Cell):\n",
+            "    free_cell(take c)\n",
+        );
+        let mir = compile_source_to_mir(FileId(55), src).expect("mir");
+        let ir = emit_llvm_ir("intrinsics_check", &mir, None).expect("ir");
+        tpde_subset_check(&ir).expect("tpde legal");
+        assert!(ir.contains("@llvm.sqrt.f64"), "{ir}");
+        assert!(ir.contains("sitofp i64"), "{ir}");
+        assert!(ir.contains("fptosi double"), "{ir}");
+        assert!(ir.contains("@kolv_free"), "{ir}");
+        let bc = emit_thinlto_bitcode_only("intrinsics_check", &mir).expect("bc");
+        assert_ne!(bc.len(), 0);
     }
 }

@@ -1,0 +1,39 @@
+enum Expr:
+    Lit(Int)
+    Add(Expr, Expr)
+    Mul(Expr, Expr)
+
+fn kolv_expr_build(depth: Int, seed: Int) -> Expr:
+    if depth <= 0:
+        return Lit((seed % 97) + 1)
+    let s1 = (seed * 3 + 1) % 1009
+    let s2 = (seed * 5 + 2) % 1009
+    if (depth % 2) == 0:
+        return Add(kolv_expr_build(depth - 1, s1), kolv_expr_build(depth - 1, s2))
+    return Mul(kolv_expr_build(depth - 1, s1), kolv_expr_build(depth - 1, s2))
+
+@fip
+fn kolv_expr_rewrite(take e: Expr) -> Expr:
+    match e:
+        Lit(v) => Lit((v + 1) % 1000)
+        Add(l, r) => Mul(kolv_expr_rewrite(take r), kolv_expr_rewrite(take l))
+        Mul(l, r) => Add(kolv_expr_rewrite(take r), kolv_expr_rewrite(take l))
+
+fn kolv_expr_eval(e: in Expr) -> Int:
+    match e:
+        Lit(v) => v
+        Add(l, r) => (kolv_expr_eval(l) + kolv_expr_eval(r)) % 1000000007
+        Mul(l, r) => (kolv_expr_eval(l) * kolv_expr_eval(r)) % 1000000007
+
+fn kolv_expr_free(take e: Expr):
+    match e:
+        Lit(_v) =>
+            free_cell(take e)
+        Add(l, r) =>
+            kolv_expr_free(take l)
+            kolv_expr_free(take r)
+            free_cell(take e)
+        Mul(l, r) =>
+            kolv_expr_free(take l)
+            kolv_expr_free(take r)
+            free_cell(take e)

@@ -60,9 +60,32 @@ impl CguCache {
     }
 
     pub fn entry_path(&self, module: &str, fingerprint: u64) -> PathBuf {
+        self.artifact_path(module, fingerprint, "ksum")
+    }
+
+    pub fn artifact_path(&self, module: &str, fingerprint: u64, ext: &str) -> PathBuf {
         let safe_name = module.replace(['/', '\\', ':', '.'], "_");
         self.root
-            .join(format!("{safe_name}_{fingerprint:016x}.ksum"))
+            .join(format!("{safe_name}_{fingerprint:016x}.{ext}"))
+    }
+
+    pub fn lookup_artifact(&self, module: &str, fingerprint: u64, ext: &str) -> Option<Vec<u8>> {
+        let path = self.artifact_path(module, fingerprint, ext);
+        fs::read(path).ok()
+    }
+
+    pub fn store_artifact(
+        &self,
+        module: &str,
+        fingerprint: u64,
+        ext: &str,
+        bytes: &[u8],
+    ) -> std::io::Result<PathBuf> {
+        fs::create_dir_all(&self.root)?;
+        let path = self.artifact_path(module, fingerprint, ext);
+        fs::write(&path, bytes)?;
+        self.evict_over_cap();
+        Ok(path)
     }
 
     pub fn lookup_ksum(&self, module: &str, fingerprint: u64) -> (Option<KsumFile>, CacheTrace) {
@@ -148,9 +171,7 @@ impl CguCache {
         let mut removed = 0usize;
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
-            if entry.path().extension().and_then(|s| s.to_str()) == Some("ksum")
-                && fs::remove_file(entry.path()).is_ok()
-            {
+            if remove_if_ksum(&entry.path()) {
                 removed += 1;
             }
         }
@@ -194,7 +215,10 @@ impl CguCache {
 }
 
 fn remove_if_ksum(path: &Path) -> bool {
-    if path.extension().and_then(|s| s.to_str()) == Some("ksum") {
+    if matches!(
+        path.extension().and_then(|s| s.to_str()),
+        Some("ksum" | "o" | "bc")
+    ) {
         fs::remove_file(path).is_ok()
     } else {
         false

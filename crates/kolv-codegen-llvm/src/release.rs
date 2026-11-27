@@ -76,6 +76,19 @@ pub fn emit_release_artifact(
     })
 }
 
+/// Emits TPDE-verified LLVM IR and compiles directly to a single ThinLTO bitcode object (`-O3 -flto=thin`).
+pub fn emit_thinlto_bitcode_only(
+    module_name: &str,
+    mir: &MirModule,
+) -> Result<Vec<u8>, LlvmCodegenError> {
+    let llvm_ir = emit_llvm_ir(module_name, mir, None)?;
+    if let Err(violations) = tpde_subset_check(&llvm_ir) {
+        let msgs: Vec<String> = violations.iter().map(ToString::to_string).collect();
+        return Err(LlvmCodegenError::TpdeSubset(msgs.join("\n")));
+    }
+    compile_llvm_ir_to_object(&llvm_ir, "-O3", true)
+}
+
 /// Compiles textual LLVM IR via host `clang` to a native object file or ThinLTO bitcode object.
 pub fn compile_llvm_ir_to_object(
     llvm_ir: &str,

@@ -1,0 +1,74 @@
+fn kolv_knuc_generate(n: Int, seq: inout Slice[U8]):
+    let u0: U8 = 0
+    let u1: U8 = 1
+    let u2: U8 = 2
+    let u3: U8 = 3
+    var seed: Int = 42
+    for i in 0..n:
+        seed = (seed * 3877 + 29573) % 139968
+        if seed < 42404:
+            seq[i] = u0
+        elif seed < 70116:
+            seq[i] = u1
+        elif seed < 97766:
+            seq[i] = u2
+        else:
+            seq[i] = u3
+
+fn kolv_knuc_clear(cap: Int, keys: inout Slice[Int], counts: inout Slice[Int]):
+    for i in 0..cap:
+        keys[i] = 0
+        counts[i] = 0
+
+fn knuc_hash_slot(stored: Int, cap_mask: Int) -> Int:
+    let x = bit_xor(stored, bit_shr(stored, 17))
+    let h = bit_and(x, 0x0FFFFFFF) * 2654435761
+    return bit_and(bit_xor(h, bit_shr(h, 8)), cap_mask)
+
+fn kolv_knuc_count_k(
+    n: Int,
+    k: Int,
+    cap: Int,
+    seq: in Slice[U8],
+    keys: inout Slice[Int],
+    counts: inout Slice[Int],
+):
+    let cap_mask = cap - 1
+    let key_mask = bit_shl(1, 2 * k) - 1
+    var key: Int = 0
+    for i in 0..(k - 1):
+        key = bit_or(bit_shl(key, 2), seq[i].to_int())
+    var i: Int = k - 1
+    while i < n:
+        key = bit_or(bit_and(bit_shl(key, 2), key_mask), seq[i].to_int())
+        let stored = key + 1
+        var slot: Int = knuc_hash_slot(stored, cap_mask)
+        while true:
+            let cur = keys[slot]
+            if cur == stored:
+                counts[slot] = counts[slot] + 1
+                break
+            elif cur == 0:
+                keys[slot] = stored
+                counts[slot] = 1
+                break
+            slot = bit_and(slot + 1, cap_mask)
+        i += 1
+
+fn kolv_knuc_lookup(
+    cap: Int,
+    encoded: Int,
+    keys: in Slice[Int],
+    counts: in Slice[Int],
+) -> Int:
+    let cap_mask = cap - 1
+    let stored = encoded + 1
+    var slot: Int = knuc_hash_slot(stored, cap_mask)
+    while true:
+        let cur = keys[slot]
+        if cur == stored:
+            return counts[slot]
+        if cur == 0:
+            return 0
+        slot = bit_and(slot + 1, cap_mask)
+    return 0
