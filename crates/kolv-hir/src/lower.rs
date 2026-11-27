@@ -516,9 +516,8 @@ impl LowerCtx {
             SyntaxKind::WithStmt => {
                 let pat = self.lower_opt_pat(node, false, None, span);
                 let init = self.lower_first_expr(node, span);
-                let body = find_child(node, SyntaxKind::Block)
-                    .map(|b| self.lower_block(&b))
-                    .unwrap_or_default();
+                let body =
+                    find_child(node, SyntaxKind::Block).map_or_default(|b| self.lower_block(&b));
                 self.alloc_stmt(StmtKind::With { pat, init, body }, span)
             }
             SyntaxKind::DeferStmt => {
@@ -539,17 +538,15 @@ impl LowerCtx {
                 self.push_scope();
                 let pat = self.lower_opt_pat(node, false, None, span);
                 let iter = self.lower_first_expr(node, span);
-                let body = find_child(node, SyntaxKind::Block)
-                    .map(|b| self.lower_block(&b))
-                    .unwrap_or_default();
+                let body =
+                    find_child(node, SyntaxKind::Block).map_or_default(|b| self.lower_block(&b));
                 self.pop_scope();
                 self.alloc_stmt(StmtKind::For { pat, iter, body }, span)
             }
             SyntaxKind::WhileStmt => {
                 let cond = self.lower_first_expr(node, span);
-                let body = find_child(node, SyntaxKind::Block)
-                    .map(|b| self.lower_block(&b))
-                    .unwrap_or_default();
+                let body =
+                    find_child(node, SyntaxKind::Block).map_or_default(|b| self.lower_block(&b));
                 self.alloc_stmt(StmtKind::While { cond, body }, span)
             }
             SyntaxKind::AssignStmt => {
@@ -853,18 +850,15 @@ impl LowerCtx {
 
     fn lower_if_expr(&mut self, node: &SyntaxNode, span: Span) -> ExprId {
         let cond = self.lower_first_expr(node, span);
-        let then_stmts = find_child(node, SyntaxKind::Block)
-            .map(|b| self.lower_block(&b))
-            .unwrap_or_default();
+        let then_stmts =
+            find_child(node, SyntaxKind::Block).map_or_default(|b| self.lower_block(&b));
         let mut elifs = Vec::new();
         for eb in node.children() {
             if eb.kind() != SyntaxKind::ElifBranch {
                 continue;
             }
             let ec = self.lower_first_expr(&eb, eb.span());
-            let eblk = find_child(&eb, SyntaxKind::Block)
-                .map(|b| self.lower_block(&b))
-                .unwrap_or_default();
+            let eblk = find_child(&eb, SyntaxKind::Block).map_or_default(|b| self.lower_block(&b));
             elifs.push((ec, eblk));
         }
         let else_stmts = find_child(node, SyntaxKind::ElseBranch)
@@ -1062,15 +1056,13 @@ fn lower_type_ref(node: &SyntaxNode) -> TypeExpr {
                 .filter(|t| t.kind() == SyntaxKind::Ident)
                 .map(|t| t.text().to_owned())
                 .collect();
-            let args = find_child(node, SyntaxKind::GenericArgList)
-                .map(|gl| {
-                    gl.children()
-                        .into_iter()
-                        .filter(|c| is_type_node(c.kind()))
-                        .map(|t| lower_type_ref(&t))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let args = find_child(node, SyntaxKind::GenericArgList).map_or_default(|gl| {
+                gl.children()
+                    .into_iter()
+                    .filter(|c| is_type_node(c.kind()))
+                    .map(|t| lower_type_ref(&t))
+                    .collect()
+            });
             TypeExpr::Named { path, args, span }
         }
         _ => TypeExpr::Error(span),

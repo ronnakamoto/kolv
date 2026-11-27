@@ -87,8 +87,7 @@ pub fn run_bind_matches(matches: &ArgMatches) -> CliOutcome {
 fn run_bind_python(matches: &ArgMatches) -> CliOutcome {
     let input = matches
         .get_one::<String>("input")
-        .map(PathBuf::from)
-        .unwrap_or_default();
+        .map_or_default(PathBuf::from);
     let opts = BindgenOptions {
         module_name: matches.get_one::<String>("name").cloned(),
         version: matches

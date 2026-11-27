@@ -1094,18 +1094,12 @@ impl FnBuilder<'_> {
             );
         }
 
-        let modes = self
-            .ctx
-            .types
-            .fn_sigs
-            .get(name)
-            .map(|sig| {
-                sig.params
-                    .iter()
-                    .map(|(_, m, _)| ParamOwnership::from(*m))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let modes = self.ctx.types.fn_sigs.get(name).map_or_default(|sig| {
+            sig.params
+                .iter()
+                .map(|(_, m, _)| ParamOwnership::from(*m))
+                .collect::<Vec<_>>()
+        });
 
         let call_args: Vec<(ParamOwnership, ValueId)> = args
             .iter()

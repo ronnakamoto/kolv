@@ -67,14 +67,11 @@ pub fn check_module_safety(module: &HirModule, types: &TypecheckResult) -> CapCh
                 param_modes,
                 reads_only,
                 fip_verified: fip_info.is_some_and(|f| f.verified),
-                reuse_sites: fip_info.map(|f| f.reuse_sites.clone()).unwrap_or_default(),
+                reuse_sites: fip_info.map_or_default(|f| f.reuse_sites.clone()),
                 capsule_returns,
-                disjoint_index_checks: borrow_info
-                    .map(|b| b.disjoint_checks.clone())
-                    .unwrap_or_default(),
+                disjoint_index_checks: borrow_info.map_or_default(|b| b.disjoint_checks.clone()),
                 verified_arena_views: borrow_info
-                    .map(|b| b.verified_arena_views.clone())
-                    .unwrap_or_default(),
+                    .map_or_default(|b| b.verified_arena_views.clone()),
                 bundle_call_modes: bundle_modes.clone(),
             },
         );

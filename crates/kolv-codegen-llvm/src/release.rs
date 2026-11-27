@@ -178,6 +178,9 @@ pub fn link_thinlto_objects(
 ) -> Result<(), LlvmCodegenError> {
     let mut cmd = Command::new("clang");
     cmd.args(["-O3", "-flto=thin"]);
+    if cfg!(target_os = "linux") {
+        cmd.arg("-fuse-ld=lld");
+    }
     for p in bitcode_objs {
         cmd.arg(p);
     }

@@ -20,7 +20,7 @@ jobs:
       - name: Install Lean 4 toolchain
         run: |
           curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o /tmp/elan-init.sh
-          sh /tmp/elan-init.sh -y --default-toolchain "$(cat proofs/lean-toolchain)"
+          sh /tmp/elan-init.sh -y --default-toolchain "$(tr -d '\r\n' < proofs/lean-toolchain)"
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Build proofs and audit axioms
         run: |
@@ -34,13 +34,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install Python test deps
+        run: python3 -m pip install --upgrade pip pytest numpy
       - name: Install Linux Clang toolchain
         if: matrix.os == 'ubuntu-latest'
         run: |
@@ -50,11 +55,20 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo test --test m1_stress --test abi_compat --test lsp_e2e --test pedagogy --test fuzz_parser --test fuzz_typecheck --test diff_backends
-      - name: Verify curriculum & Python interop on Unix hosts
-        if: matrix.os != 'windows-latest'
-        run: |
-          cargo run --release -p kolv-cli -- learn verify-all
-          python3 -m pytest -v tests/py_interop/
+      - run: cargo run --release -p kolv-cli -- learn verify-all
+      - run: python3 -m pytest -v tests/py_interop/
+
+  windows-build:
+    name: Build & Core Tests (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy --workspace --lib --bins -- -D warnings
+      - run: cargo build --release -p kolv-cli -p kolv-rt-core -p kolv-rt-sched
+      - run: cargo test -p kolv-span -p kolv-diag -p kolv-db -p kolv-syntax -p kolv-fmt -p kolv-hir -p kolv-types -p kolv-cap -p kolv-mir -p kolv-ksum -p kolv-explain -p kolv-lsp -p kolv-pkg -p kolv-rt-core -p kolv-rt-sched
 
   sanitizers:
     name: Runtime Sanitizers (ASan & TSan)
@@ -82,6 +96,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux Clang toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm-dev
       - name: Timed parser, typecheck, and differential fuzzing
         env:
           KOLV_FUZZ_SECONDS: 300

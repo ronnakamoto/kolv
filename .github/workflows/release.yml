@@ -22,7 +22,7 @@ jobs:
       - name: Install Lean 4 toolchain
         run: |
           curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o /tmp/elan-init.sh
-          sh /tmp/elan-init.sh -y --default-toolchain "$(cat proofs/lean-toolchain)"
+          sh /tmp/elan-init.sh -y --default-toolchain "$(tr -d '\r\n' < proofs/lean-toolchain)"
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
       - name: Verify M0 Lean 4 formal core and axiom audit
@@ -170,8 +170,9 @@ jobs:
         run: |
           mkdir -p dist
           VERSION="${GITHUB_REF_NAME:-v1.0.0}"
+          cp README.md editors/vscode/README.md
           cd editors/vscode
-          npx --yes @vscode/vsce package --no-dependencies --out "../../dist/kolv-vscode-${VERSION}.vsix"
+          npx --yes @vscode/vsce package --no-dependencies --allow-missing-repository --out "../../dist/kolv-vscode-${VERSION}.vsix"
       - uses: actions/upload-artifact@v4
         with:
           name: kolv-vscode-extension

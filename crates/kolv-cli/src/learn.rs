@@ -942,9 +942,8 @@ fn build_round_summaries(
         .into_iter()
         .map(|r| {
             let devs = round_devs.get(&r);
-            let mut r_hours: Vec<f64> = devs
-                .map(|m| m.values().copied().map(ms_to_hours).collect())
-                .unwrap_or_default();
+            let mut r_hours: Vec<f64> =
+                devs.map_or_default(|m| m.values().copied().map(ms_to_hours).collect());
             r_hours.sort_by(f64::total_cmp);
             let (attempts, error_attempts) = round_counts.get(&r).copied().unwrap_or((0, 0));
             let qlist = round_quizzes.get(&r);
