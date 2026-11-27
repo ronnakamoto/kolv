@@ -1,6 +1,10 @@
 /target
 /proofs/.lake
 .kolv/
+dist/
+__pycache__/
+.pytest_cache/
+*.pyc
 *.profraw
 *.profdata
 *.whl

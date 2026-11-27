@@ -17,6 +17,7 @@ members = [
     "crates/kolv-lsp",
     "crates/kolv-cli",
     "crates/kolv-pkg",
+    "crates/kolv-bindgen-py",
     "runtime/kolv-rt-core",
     "runtime/kolv-rt-sched",
 ]
@@ -43,6 +44,7 @@ kolv-ksum = { path = "crates/kolv-ksum" }
 kolv-explain = { path = "crates/kolv-explain" }
 kolv-lsp = { path = "crates/kolv-lsp" }
 kolv-pkg = { path = "crates/kolv-pkg" }
+kolv-bindgen-py = { path = "crates/kolv-bindgen-py" }
 kolv-rt-core = { path = "runtime/kolv-rt-core" }
 kolv-rt-sched = { path = "runtime/kolv-rt-sched" }
 

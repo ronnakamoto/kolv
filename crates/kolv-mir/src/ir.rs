@@ -374,7 +374,8 @@ fn local_kind_inner<S: std::hash::BuildHasher>(
         Ty::Str => LocalKind::CowContainer,
         Ty::Named { name, .. } => match name.as_str() {
             "ReuseToken" => LocalKind::Unboxed,
-            "Vec" | "Map" | "Slice" => LocalKind::CowContainer,
+            "Vec" | "Map" | "Slice" | "ArrowArrayView" | "ArrowDeviceArray" | "ArrowStream"
+            | "DlPackTensor" => LocalKind::CowContainer,
             "Shared" => LocalKind::SharedAtomic,
             "Capsule" | "Scope" | "Arena" | "ArenaView" | "File" => LocalKind::CapsuleHandle,
             _ => {

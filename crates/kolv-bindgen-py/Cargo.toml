@@ -1,0 +1,22 @@
+[package]
+name = "kolv-bindgen-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kolv-cap.workspace = true
+kolv-codegen-cranelift.workspace = true
+kolv-codegen-llvm.workspace = true
+kolv-diag.workspace = true
+kolv-hir.workspace = true
+kolv-ksum.workspace = true
+kolv-mir.workspace = true
+kolv-pkg.workspace = true
+kolv-span.workspace = true
+kolv-syntax.workspace = true
+kolv-types.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

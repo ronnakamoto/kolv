@@ -69,7 +69,19 @@ pub fn param_attrs(ownership: ParamOwnership, ty: &Ty) -> &'static str {
 
 fn is_buffer_ty(ty: &Ty) -> bool {
     matches!(ty, Ty::Str)
-        || ty_head_name(ty).is_some_and(|n| matches!(n, "Slice" | "Vec" | "Map" | "Str"))
+        || ty_head_name(ty).is_some_and(|n| {
+            matches!(
+                n,
+                "Slice"
+                    | "Vec"
+                    | "Map"
+                    | "Str"
+                    | "ArrowArrayView"
+                    | "ArrowDeviceArray"
+                    | "ArrowStream"
+                    | "DlPackTensor"
+            )
+        })
 }
 
 /// Element byte stride in contiguous `CowBuf` / `ForeignBuf` storage.

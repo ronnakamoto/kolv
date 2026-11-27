@@ -1,0 +1,22 @@
+@py_export
+fn arrow_etl_batch(
+    price: in ArrowArrayView[F64],
+    qty: in ArrowArrayView[F64],
+    disc: in ArrowArrayView[F64],
+    n: Int,
+    min_price: F64,
+) -> F64:
+    var total: F64 = 0.0
+    for i in 0..n:
+        let p = price[i]
+        if p >= min_price:
+            total += p * qty[i] * (1.0 - disc[i])
+    return total
+
+@py_export
+fn arrow_stream_sum(stream: in ArrowStream[F64]) -> F64:
+    var total: F64 = 0.0
+    let n = stream.len()
+    for i in 0..n:
+        total += stream[i]
+    return total

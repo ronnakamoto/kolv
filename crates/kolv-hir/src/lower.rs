@@ -396,12 +396,9 @@ impl LowerCtx {
         let id = FnId(self.module.functions.len() as u32);
         let name = first_ident(node).map_or_else(|| "<fn>".to_owned(), |t| t.text().to_owned());
         let is_pub = has_token(node, SyntaxKind::PubKw);
-        let is_fip = node.children().into_iter().any(|c| {
-            c.kind() == SyntaxKind::Attribute && first_ident(&c).is_some_and(|t| t.text() == "fip")
-        });
-        let is_test = node.children().into_iter().any(|c| {
-            c.kind() == SyntaxKind::Attribute && first_ident(&c).is_some_and(|t| t.text() == "test")
-        });
+        let is_fip = has_attr(node, "fip");
+        let is_test = has_attr(node, "test");
+        let is_py_export = has_attr(node, "py_export");
         let generic_params = Self::lower_generic_params(node);
 
         self.push_scope();
@@ -443,6 +440,7 @@ impl LowerCtx {
             is_pub,
             is_fip,
             is_test,
+            is_py_export,
             generic_params,
             params,
             ret_ty,
@@ -1102,6 +1100,12 @@ fn find_token_span(node: &SyntaxNode, kind: SyntaxKind) -> Option<Span> {
         .into_iter()
         .find(|t| t.kind() == kind)
         .map(|t| t.span())
+}
+
+fn has_attr(node: &SyntaxNode, attr_name: &str) -> bool {
+    node.children().into_iter().any(|c| {
+        c.kind() == SyntaxKind::Attribute && first_ident(&c).is_some_and(|t| t.text() == attr_name)
+    })
 }
 
 fn extract_param_mode(node: &SyntaxNode) -> Option<PassMode> {

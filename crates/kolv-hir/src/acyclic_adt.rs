@@ -103,6 +103,10 @@ fn collect_direct_value_structs(ty: &TypeExpr, out: &mut Vec<String>) {
                         | "Shared"
                         | "Capsule"
                         | "Slice"
+                        | "ArrowArrayView"
+                        | "ArrowDeviceArray"
+                        | "ArrowStream"
+                        | "DlPackTensor"
                         | "Option"
                         | "Result"
                 ) {

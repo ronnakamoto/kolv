@@ -1,5 +1,6 @@
 //! Kolv compiler command-line entrypoint.
 
+mod bind;
 mod learn;
 mod repl;
 mod runner;
@@ -73,6 +74,7 @@ fn cli() -> Command {
         .subcommand(runner::new_subcommand())
         .subcommand(runner::add_subcommand())
         .subcommand(runner::pkg_subcommand())
+        .subcommand(bind::bind_subcommand())
         .subcommand(learn::learn_subcommand())
         .subcommand(Command::new("repl").about("Launch the interactive Kolv JIT REPL"))
         .subcommand(
@@ -178,6 +180,7 @@ fn main() -> ExitCode {
         Some(("new", m)) => runner::run_new_matches(m),
         Some(("add", m)) => runner::run_add_matches(m),
         Some(("pkg", m)) => runner::run_pkg_matches(m),
+        Some(("bind", m)) => bind::run_bind_matches(m),
         Some(("learn", m)) => learn::run_learn_matches(m),
         Some(("explain", m)) => {
             let file = m
@@ -386,6 +389,10 @@ mod tests {
             .try_get_matches_from(["kolv", "learn", "report", "logs/"])
             .expect("parse learn report");
         assert_eq!(learn_report.subcommand_name(), Some("learn"));
+        let bind_py = super::cli()
+            .try_get_matches_from(["kolv", "bind", "python", "ext.kolv", "--out", "dist"])
+            .expect("parse bind python");
+        assert_eq!(bind_py.subcommand_name(), Some("bind"));
         let _ = PathBuf::from(".");
     }
 

@@ -1,0 +1,23 @@
+@py_export
+fn dlpack_norm_stats(t: in DlPackTensor[F64], n: Int) -> F64:
+    var sum_sq: F64 = 0.0
+    for i in 0..n:
+        let v = t[i]
+        sum_sq += v * v
+    return sum_sq
+
+@py_export
+fn normalize_and_smooth(
+    src: in Slice[F64],
+    dst: inout Slice[F64],
+    n: Int,
+    mean: F64,
+    inv_std: F64,
+):
+    for i in 2..(n - 2):
+        let a = (src[i - 2] - mean) * inv_std
+        let b = (src[i - 1] - mean) * inv_std
+        let c = (src[i] - mean) * inv_std
+        let d = (src[i + 1] - mean) * inv_std
+        let e = (src[i + 2] - mean) * inv_std
+        dst[i] = 0.1 * a + 0.2 * b + 0.4 * c + 0.2 * d + 0.1 * e

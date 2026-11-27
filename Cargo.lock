@@ -721,6 +721,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "kolv-bindgen-py"
+version = "0.1.0"
+dependencies = [
+ "kolv-cap",
+ "kolv-codegen-cranelift",
+ "kolv-codegen-llvm",
+ "kolv-diag",
+ "kolv-hir",
+ "kolv-ksum",
+ "kolv-mir",
+ "kolv-pkg",
+ "kolv-span",
+ "kolv-syntax",
+ "kolv-types",
+ "thiserror",
+]
+
+[[package]]
 name = "kolv-cap"
 version = "0.1.0"
 dependencies = [
@@ -738,6 +756,7 @@ name = "kolv-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "kolv-bindgen-py",
  "kolv-cap",
  "kolv-codegen-cranelift",
  "kolv-codegen-llvm",

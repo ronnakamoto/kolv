@@ -166,7 +166,16 @@ impl<'a> TypeChecker<'a> {
         );
 
         // Built-in core bundle definitions matching stdlib foundations.
-        for container in ["Vec", "Map", "Arena", "Slice"] {
+        for container in [
+            "Vec",
+            "Map",
+            "Arena",
+            "Slice",
+            "ArrowArrayView",
+            "ArrowDeviceArray",
+            "ArrowStream",
+            "DlPackTensor",
+        ] {
             self.bundles.insert(
                 (container.to_owned(), "at".to_owned()),
                 BundleSig {
@@ -527,27 +536,35 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn is_known_named_type(&self, name: &str) -> bool {
+    fn is_zero_copy_view_name(name: &str) -> bool {
         matches!(
             name,
-            "Vec"
-                | "Map"
-                | "Slice"
-                | "Arena"
-                | "Id"
-                | "ArenaView"
-                | "Shared"
-                | "Capsule"
-                | "Scope"
-                | "Task"
-                | "Channel"
-                | "Option"
-                | "Result"
-                | "File"
-                | "IoError"
-                | "Canvas"
-                | "Self"
-        ) || self.structs.contains_key(name)
+            "Slice" | "ArrowArrayView" | "ArrowDeviceArray" | "ArrowStream" | "DlPackTensor"
+        )
+    }
+
+    fn is_known_named_type(&self, name: &str) -> bool {
+        Self::is_zero_copy_view_name(name)
+            || matches!(
+                name,
+                "Vec"
+                    | "Map"
+                    | "Arena"
+                    | "Id"
+                    | "ArenaView"
+                    | "Shared"
+                    | "Capsule"
+                    | "Scope"
+                    | "Task"
+                    | "Channel"
+                    | "Option"
+                    | "Result"
+                    | "File"
+                    | "IoError"
+                    | "Canvas"
+                    | "Self"
+            )
+            || self.structs.contains_key(name)
             || self.enums.enums.contains_key(name)
     }
 
@@ -726,7 +743,9 @@ impl<'a> TypeChecker<'a> {
             Ty::Named { name, args } if name == "Range" => {
                 args.into_iter().next().unwrap_or(Ty::Int)
             }
-            Ty::Named { name, args } if matches!(name.as_str(), "Vec" | "Slice" | "ArenaView") => {
+            Ty::Named { name, args }
+                if name == "Vec" || name == "ArenaView" || Self::is_zero_copy_view_name(&name) =>
+            {
                 args.into_iter()
                     .next()
                     .unwrap_or_else(|| self.table.fresh())
@@ -1325,7 +1344,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 Some(Ty::Unit)
             }
-            ("Vec" | "Slice", "len") => Some(Ty::Int),
+            (n, "len") if n == "Vec" || Self::is_zero_copy_view_name(n) => Some(Ty::Int),
             ("Map", "new") => {
                 let k = targs.first().cloned().unwrap_or_else(|| self.table.fresh());
                 let v = targs.get(1).cloned().unwrap_or_else(|| self.table.fresh());
@@ -1536,20 +1555,21 @@ impl<'a> TypeChecker<'a> {
                     return fty.clone();
                 }
                 // Static methods handled in `synth_call`; return placeholder Fn/Named.
-                if matches!(
-                    name.as_str(),
-                    "Vec"
-                        | "Map"
-                        | "Arena"
-                        | "Shared"
-                        | "Capsule"
-                        | "File"
-                        | "parallel"
-                        | "Slice"
-                        | "Scope"
-                        | "Task"
-                        | "ArenaView"
-                ) {
+                if Self::is_zero_copy_view_name(name.as_str())
+                    || matches!(
+                        name.as_str(),
+                        "Vec"
+                            | "Map"
+                            | "Arena"
+                            | "Shared"
+                            | "Capsule"
+                            | "File"
+                            | "parallel"
+                            | "Scope"
+                            | "Task"
+                            | "ArenaView"
+                    )
+                {
                     return self.table.fresh();
                 }
             }
@@ -1590,7 +1610,9 @@ impl<'a> TypeChecker<'a> {
             .is_some_and(|t| matches!(t, Ty::Named { name, .. } if name == "Range"));
 
         match self.table.resolve(&base_ty) {
-            Ty::Named { name, args: targs } if matches!(name.as_str(), "Slice" | "Vec") => {
+            Ty::Named { name, args: targs }
+                if name == "Vec" || Self::is_zero_copy_view_name(&name) =>
+            {
                 let elem = targs
                     .into_iter()
                     .next()

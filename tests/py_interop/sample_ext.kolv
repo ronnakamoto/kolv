@@ -1,0 +1,71 @@
+@py_export
+fn scale_add_inplace(xs: inout Slice[F64], n: Int, alpha: F64, beta: F64):
+    for i in 0..n:
+        xs[i] = xs[i] * alpha + beta
+
+@py_export
+fn sum_slice(xs: in Slice[F64], n: Int) -> F64:
+    var s: F64 = 0.0
+    for i in 0..n:
+        s += xs[i]
+    return s
+
+@py_export
+fn sum_arrow(arr: in ArrowArrayView[F64], n: Int) -> F64:
+    var s: F64 = 0.0
+    for i in 0..n:
+        s += arr[i]
+    return s
+
+@py_export
+fn sum_arrow_device(arr: in ArrowDeviceArray[F64], n: Int) -> F64:
+    var s: F64 = 0.0
+    for i in 0..n:
+        s += arr[i]
+    return s
+
+@py_export
+fn sum_arrow_stream(stream: in ArrowStream[F64]) -> F64:
+    var s: F64 = 0.0
+    let n = stream.len()
+    for i in 0..n:
+        s += stream[i]
+    return s
+
+@py_export
+fn sum_dlpack(t: in DlPackTensor[F64], n: Int) -> F64:
+    var s: F64 = 0.0
+    for i in 0..n:
+        s += t[i]
+    return s
+
+@py_export
+fn safe_div(a: F64, b: F64) -> Result[F64, Str]:
+    if b == 0.0:
+        return Err("division by zero")
+    return Ok(a / b)
+
+@py_export
+fn find_positive(x: Int) -> Option[Int]:
+    if x > 0:
+        return Some(x)
+    return None
+
+@py_export
+fn str_byte_len(s: in Str) -> Int:
+    return s.len()
+
+@py_export
+fn sum_vec_ints(xs: in Vec[Int], n: Int) -> Int:
+    var acc: Int = 0
+    for i in 0..n:
+        acc += xs[i]
+    return acc
+
+@py_export
+fn cpu_spin_work(xs: in Slice[F64], n: Int, reps: Int) -> F64:
+    var acc: F64 = 0.0
+    for _r in 0..reps:
+        for i in 0..n:
+            acc += xs[i] * 0.0001
+    return acc

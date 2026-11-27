@@ -119,6 +119,12 @@ impl FnDecl {
             .any(|attr| attr.name().is_some_and(|t| t.text() == "test"))
     }
 
+    pub fn is_py_export(&self) -> bool {
+        self.attributes()
+            .into_iter()
+            .any(|attr| attr.name().is_some_and(|t| t.text() == "py_export"))
+    }
+
     pub fn is_pub(&self) -> bool {
         self.syntax
             .tokens()

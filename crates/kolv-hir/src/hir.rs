@@ -105,6 +105,7 @@ pub struct HirParam {
 }
 
 /// Top-level or trait/impl function declaration.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct HirFn {
     pub id: FnId,
@@ -112,6 +113,7 @@ pub struct HirFn {
     pub is_pub: bool,
     pub is_fip: bool,
     pub is_test: bool,
+    pub is_py_export: bool,
     pub generic_params: Vec<HirGenericParam>,
     pub params: Vec<HirParam>,
     pub ret_ty: Option<TypeExpr>,

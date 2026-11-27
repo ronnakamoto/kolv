@@ -18,6 +18,7 @@ path = "../../tests/pedagogy/verify_exercises.rs"
 
 [dependencies]
 clap.workspace = true
+kolv-bindgen-py.workspace = true
 kolv-cap.workspace = true
 kolv-codegen-cranelift.workspace = true
 kolv-codegen-llvm.workspace = true
