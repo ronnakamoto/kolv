@@ -1,0 +1,284 @@
+//! Bidirectional local type inference, trait coherence, and match exhaustiveness checking.
+
+pub mod bidir;
+pub mod exhaustiveness;
+pub mod traits;
+pub mod ty;
+pub mod unify;
+
+use std::sync::Arc;
+
+use kolv_db::{Cancelled, Database};
+use kolv_diag::Diagnostic;
+use kolv_hir::{HirModule, ModuleInterface, lower_file, lower_source, module_interface};
+use kolv_span::FileId;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+pub use bidir::{BundleSig, FnSig, TypeChecker};
+pub use traits::{TraitMethodSig, TraitRegistry, check_traits_and_coherence};
+pub use ty::Ty;
+
+/// Complete typechecking output for one module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypecheckResult {
+    pub expr_types: Vec<Ty>,
+    pub local_types: Vec<Ty>,
+    pub fn_sigs: FxHashMap<String, FnSig>,
+    pub enum_ctors: FxHashSet<String>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl std::hash::Hash for TypecheckResult {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.expr_types.hash(state);
+        self.local_types.hash(state);
+        self.enum_ctors.len().hash(state);
+        self.diagnostics.len().hash(state);
+        for d in &self.diagnostics {
+            d.code.hash(state);
+            d.message.hash(state);
+        }
+    }
+}
+
+/// Typechecks an already lowered [`HirModule`] against zero or more imported [`ModuleInterface`]s.
+pub fn typecheck_hir(module: &HirModule, imports: &[&ModuleInterface]) -> TypecheckResult {
+    let mut diagnostics = Vec::new();
+    let _traits = check_traits_and_coherence(module, imports, &mut diagnostics);
+    let mut tc = TypeChecker::new(module, imports);
+    tc.run();
+    diagnostics.extend(tc.diagnostics);
+
+    TypecheckResult {
+        expr_types: tc.expr_types,
+        local_types: tc.local_types,
+        fn_sigs: tc.fn_sigs,
+        enum_ctors: tc.ctor_to_enum.keys().cloned().collect(),
+        diagnostics,
+    }
+}
+
+/// Standalone single-file typechecker helper.
+pub fn typecheck_source(file: FileId, source: &str) -> TypecheckResult {
+    let lowered = lower_source(file, source);
+    let mut out = typecheck_hir(&lowered.module, &[]);
+    let mut diags = lowered.diagnostics;
+    diags.extend(out.diagnostics);
+    out.diagnostics = diags;
+    out
+}
+
+/// Incremental Salsa-memoized module typecheck depending only on [`module_interface`] for imports.
+pub fn typecheck_module(
+    db: &Database,
+    file: FileId,
+    imports: Vec<FileId>,
+) -> Result<Arc<TypecheckResult>, Cancelled> {
+    db.try_memoized("typecheck_module", (file, imports), |db, (fid, imps)| {
+        let Ok(lowered) = lower_file(db, fid) else {
+            return TypecheckResult {
+                expr_types: Vec::new(),
+                local_types: Vec::new(),
+                fn_sigs: FxHashMap::default(),
+                enum_ctors: FxHashSet::default(),
+                diagnostics: Vec::new(),
+            };
+        };
+        let mut iface_arcs = Vec::with_capacity(imps.len());
+        for dep in imps {
+            if let Ok(iface) = module_interface(db, dep) {
+                iface_arcs.push(iface);
+            }
+        }
+        let iface_refs: Vec<&ModuleInterface> = iface_arcs.iter().map(Arc::as_ref).collect();
+        let mut res = typecheck_hir(&lowered.module, &iface_refs);
+        let mut diags = lowered.diagnostics.clone();
+        diags.extend(res.diagnostics);
+        res.diagnostics = diags;
+        res
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kolv_db::{ModuleId, QueryEvent};
+    use kolv_diag::codes;
+    use std::time::Instant;
+
+    #[test]
+    fn typechecks_all_plan_v3_programs_with_shared_workspace_prelude() {
+        let db = Database::new();
+        let prelude = FileId(10);
+        let f_fib = FileId(0);
+        let f_bundle = FileId(1);
+        let f_arena = FileId(2);
+        let f_parallel = FileId(3);
+
+        db.set_source(
+            prelude,
+            "workspace_prelude.kolv",
+            include_str!("../../../tests/ui/types/workspace_prelude.kolv"),
+            ModuleId(10),
+        );
+        db.set_source(
+            f_fib,
+            "01_fib.kolv",
+            include_str!("../../../tests/ui/parser/01_fib.kolv"),
+            ModuleId(0),
+        );
+        db.set_source(
+            f_bundle,
+            "02_bundle_matmul.kolv",
+            include_str!("../../../tests/ui/parser/02_bundle_matmul.kolv"),
+            ModuleId(1),
+        );
+        db.set_source(
+            f_arena,
+            "03_arena_with.kolv",
+            include_str!("../../../tests/ui/parser/03_arena_with.kolv"),
+            ModuleId(2),
+        );
+        db.set_source(
+            f_parallel,
+            "04_parallel_capsule.kolv",
+            include_str!("../../../tests/ui/parser/04_parallel_capsule.kolv"),
+            ModuleId(3),
+        );
+
+        for (name, fid, deps) in [
+            ("fib", f_fib, vec![]),
+            ("bundle_matmul", f_bundle, vec![prelude]),
+            ("arena_with", f_arena, vec![]),
+            ("parallel_capsule", f_parallel, vec![prelude]),
+        ] {
+            let res = typecheck_module(&db, fid, deps).expect("not cancelled");
+            assert!(
+                res.diagnostics.is_empty(),
+                "{name} produced type diagnostics: {:?}",
+                res.diagnostics
+            );
+        }
+    }
+
+    #[test]
+    fn salsa_early_cutoff_skips_downstream_typecheck_on_body_edit() {
+        let db = Database::new();
+        db.enable_event_log(true);
+        let dep = FileId(0);
+        let app = FileId(1);
+
+        db.set_source(
+            dep,
+            "dep.kolv",
+            "fn helper(x: Int) -> Int:\n    return x + 1\n",
+            ModuleId(0),
+        );
+        db.set_source(
+            app,
+            "app.kolv",
+            "fn main() -> Int:\n    return helper(10)\n",
+            ModuleId(1),
+        );
+
+        let r1 = typecheck_module(&db, app, vec![dep]).expect("ok");
+        assert!(r1.diagnostics.is_empty(), "{:?}", r1.diagnostics);
+        let _ = db.take_events();
+
+        // Edit body of dep without changing signature.
+        db.set_source(
+            dep,
+            "dep.kolv",
+            "fn helper(x: Int) -> Int:\n    let t = x * 3\n    return t - 1\n",
+            ModuleId(0),
+        );
+
+        let r2 = typecheck_module(&db, app, vec![dep]).expect("ok");
+        assert!(r2.diagnostics.is_empty(), "{:?}", r2.diagnostics);
+
+        let events = db.take_events();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                QueryEvent::ValidatedMemoized {
+                    query: "typecheck_module",
+                    ..
+                }
+            )),
+            "expected ValidatedMemoized for app: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                QueryEvent::WillExecute {
+                    query: "typecheck_module",
+                    ..
+                }
+            )),
+            "downstream typecheck_module must NOT re-execute: {events:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_implicit_coercion_let_mutation_and_non_exhaustive_match() {
+        let bad_coerce = "fn mix(x: Int) -> F64:\n    return x\n";
+        let r1 = typecheck_source(FileId(0), bad_coerce);
+        assert!(
+            r1.diagnostics
+                .iter()
+                .any(|d| d.code == codes::E0203_TYPE_MISMATCH && !d.fixits.is_empty())
+        );
+
+        let bad_let = "fn mut_let():\n    let xs = Vec[Int].new()\n    xs.push(1)\n";
+        let r2 = typecheck_source(FileId(1), bad_let);
+        assert!(
+            r2.diagnostics
+                .iter()
+                .any(|d| d.code == codes::E0210_IMMUTABLE_BINDING && !d.fixits.is_empty())
+        );
+
+        let bad_match = "enum Color:\n    Red\n    Green\n    Blue\n\nfn code(c: Color) -> Int:\n    match c:\n        Red => 1\n        Green => 2\n";
+        let r3 = typecheck_source(FileId(2), bad_match);
+        assert!(
+            r3.diagnostics
+                .iter()
+                .any(|d| d.code == codes::E0212_NON_EXHAUSTIVE_MATCH && d.message.contains("Blue"))
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_trait_impl_and_invalid_try() {
+        let bad_trait = "trait Show:\n    fn show(in self) -> Str\n\nstruct A:\n    x: Int\n\nimpl Show for A:\n    fn show(in self) -> Str:\n        return \"a\"\n\nimpl Show for A:\n    fn show(in self) -> Str:\n        return \"b\"\n";
+        let r1 = typecheck_source(FileId(0), bad_trait);
+        assert!(
+            r1.diagnostics
+                .iter()
+                .any(|d| d.code == codes::E0215_TRAIT_COHERENCE)
+        );
+
+        let bad_try = "fn bad() -> Int:\n    return 5?\n";
+        let r2 = typecheck_source(FileId(1), bad_try);
+        assert!(
+            r2.diagnostics
+                .iter()
+                .any(|d| d.code == codes::E0220_INVALID_TRY)
+        );
+    }
+
+    #[test]
+    fn deeply_nested_expressions_typecheck_in_linear_time() {
+        let mut expr = "1".to_owned();
+        for _ in 0..35 {
+            expr = format!("({expr} + 1)");
+        }
+        let src = format!("fn deep() -> Int:\n    return {expr}\n");
+        let t0 = Instant::now();
+        let res = typecheck_source(FileId(0), &src);
+        let elapsed = t0.elapsed();
+        assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
+        assert!(
+            elapsed.as_millis() < 50,
+            "nested inference took too long: {elapsed:?}"
+        );
+    }
+}

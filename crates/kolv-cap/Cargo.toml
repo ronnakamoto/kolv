@@ -1,0 +1,17 @@
+[package]
+name = "kolv-cap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kolv-db.workspace = true
+kolv-diag.workspace = true
+kolv-hir.workspace = true
+kolv-span.workspace = true
+kolv-syntax.workspace = true
+kolv-types.workspace = true
+rustc-hash.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,12 @@
+fn swap_elem(a: inout F64, b: inout F64):
+    return
+
+fn reorder_pair(arr: inout Slice[F64], i: Int, j: Int):
+    swap_elem(arr[i], arr[j])
+
+fn bump_counter(cap: in Shared[Capsule[Map[Str, Int]]], key: in Str) -> Int:
+    return cap.lock(|m: inout Map[Str, Int]|
+        let next = m.entry(key, default: 0) + 1
+        m[key] = next
+        return next
+    )

@@ -1,0 +1,6 @@
+enum Tree:
+    Leaf(Int)
+    Node(Tree, Tree)
+
+fn dot(xs: in Slice[F64], ys: in Slice[F64]) -> F64:
+    return 0.0

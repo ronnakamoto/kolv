@@ -90,13 +90,23 @@ pub mod codes {
     pub const E0102_UNCLOSED_STRING: ErrorCode = ErrorCode::err(102);
     pub const E0103_INVALID_INDENT: ErrorCode = ErrorCode::err(103);
     pub const E0104_EXPECTED_TOKEN: ErrorCode = ErrorCode::err(104);
+    pub const E0201_MISSING_BOUNDARY_TYPE: ErrorCode = ErrorCode::err(201);
+    pub const E0202_UNKNOWN_IDENT: ErrorCode = ErrorCode::err(202);
+    pub const E0203_TYPE_MISMATCH: ErrorCode = ErrorCode::err(203);
+    pub const E0204_UNKNOWN_TYPE: ErrorCode = ErrorCode::err(204);
     pub const E0205_CYCLIC_ADT: ErrorCode = ErrorCode::err(205);
+    pub const E0210_IMMUTABLE_BINDING: ErrorCode = ErrorCode::err(210);
     pub const E0212_NON_EXHAUSTIVE_MATCH: ErrorCode = ErrorCode::err(212);
+    pub const E0215_TRAIT_COHERENCE: ErrorCode = ErrorCode::err(215);
+    pub const E0220_INVALID_TRY: ErrorCode = ErrorCode::err(220);
+    pub const W0201_UNREACHABLE_ARM: ErrorCode = ErrorCode::warn(201);
     pub const E0301_MISSING_BUNDLE_MODE: ErrorCode = ErrorCode::err(301);
     pub const E0302_MISSING_INOUT: ErrorCode = ErrorCode::err(302);
     pub const E0303_ESCAPING_BORROW: ErrorCode = ErrorCode::err(303);
     pub const E0304_USE_AFTER_TAKE: ErrorCode = ErrorCode::err(304);
+    pub const E0305_OVERLAPPING_BORROW: ErrorCode = ErrorCode::err(305);
     pub const E0401_ESCAPING_CLOSURE_BORROW: ErrorCode = ErrorCode::err(401);
+    pub const E0405_ESCAPING_HANDLER: ErrorCode = ErrorCode::err(405);
     pub const E0501_FIP_ALLOCATION: ErrorCode = ErrorCode::err(501);
     pub const E0601_CONCURRENT_ALIAS_MUT: ErrorCode = ErrorCode::err(601);
     pub const N0301_VALUE_COPY_HINT: ErrorCode = ErrorCode::note(301);
@@ -125,7 +135,7 @@ pub enum LabelStyle {
 }
 
 /// Source highlight attached to a [`Diagnostic`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Label {
     pub span: Span,
     pub message: String,
@@ -142,14 +152,14 @@ pub enum Applicability {
 }
 
 /// Atomic byte replacement inside one file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TextEdit {
     pub span: Span,
     pub replacement: String,
 }
 
 /// Machine-checkable quick-fix edit group attached to a diagnostic.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FixIt {
     pub title: String,
     pub edits: Vec<TextEdit>,
@@ -158,7 +168,7 @@ pub struct FixIt {
 
 /// Structured compiler diagnostic built via fluent setters.
 #[must_use]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub severity: Severity,
     pub code: ErrorCode,
