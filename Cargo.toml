@@ -9,6 +9,7 @@ members = [
     "crates/kolv-hir",
     "crates/kolv-types",
     "crates/kolv-cap",
+    "crates/kolv-mir",
 ]
 
 [workspace.package]
@@ -26,6 +27,7 @@ kolv-fmt = { path = "crates/kolv-fmt" }
 kolv-hir = { path = "crates/kolv-hir" }
 kolv-types = { path = "crates/kolv-types" }
 kolv-cap = { path = "crates/kolv-cap" }
+kolv-mir = { path = "crates/kolv-mir" }
 
 parking_lot = "0.12"
 rustc-hash = "2.1"

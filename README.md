@@ -12,6 +12,7 @@ A statically typed, AOT-compiled programming language built on Mutable Value Sem
 - `crates/kolv-hir` — Arena-indexed HIR, Method Bundle desugaring, and acyclic ADT verification.
 - `crates/kolv-types` — Bidirectional local typechecker, trait coherence, and match exhaustiveness.
 - `crates/kolv-cap` — Second-class borrow exclusivity, System Capless captures, `Capsule` detach analysis, and `@fip` verification.
+- `crates/kolv-mir` — Typed SSA MIR, monomorphization, DPS, TRMC, Lobster ownership inference, Perceus RC/reuse, and structural verifier.
 
 ## Building & Testing
 

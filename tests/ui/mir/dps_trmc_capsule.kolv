@@ -1,0 +1,27 @@
+struct BigMatrixMeta:
+    rows: Int
+    cols: Int
+    stride: Int
+
+fn make_meta(r: Int, c: Int) -> BigMatrixMeta:
+    return BigMatrixMeta(rows: r, cols: c, stride: c * 8)
+
+fn use_meta(r: Int, c: Int) -> BigMatrixMeta:
+    return make_meta(r, c)
+
+fn generic_id[T](x: in T) -> T:
+    return x
+
+fn call_generic_id(v: Int) -> Int:
+    return generic_id(v)
+
+fn pop_owned_str(c: in Shared[Capsule[Map[Str, Str]]], k: in Str) -> Str:
+    return c.lock(|m: inout Map[Str, Str]|
+        return m[k]
+    )
+
+fn remove_owned_str(c: in Shared[Capsule[Map[Str, Str]]], k: in Str) -> Str:
+    return c.lock(|m: inout Map[Str, Str]|
+        let v = m[k]
+        return take v
+    )

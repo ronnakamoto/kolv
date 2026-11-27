@@ -1,0 +1,444 @@
+//! Lobster static borrow/ownership inference, Perceus drop-guided reuse, and `Capsule` detach guards.
+
+use kolv_cap::CapsuleReturnKind;
+use kolv_span::Span;
+use kolv_types::Ty;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::ir::{
+    InstKind, LocalKind, MirFn, MirInst, MirModule, ParamOwnership, PassTag, Provenance,
+    Terminator, ValueId, local_kind_of,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnershipState {
+    Unboxed,
+    Borrowed,
+    OwnedUnique,
+}
+
+/// Executes Lobster ownership inference, Perceus `Reset`/`Reuse` fusion, and `DetachIfShared`.
+pub fn run_lobster_and_perceus(module: &mut MirModule) {
+    let structs = module.structs.clone();
+    for f in &mut module.functions {
+        process_fn(f, &structs);
+    }
+}
+
+fn process_fn(f: &mut MirFn, structs: &FxHashMap<String, Vec<(String, Ty)>>) {
+    fuse_drop_guided_reuse(f);
+    insert_capsule_detaches(f);
+    insert_perceus_rc(f, structs);
+}
+
+fn fuse_drop_guided_reuse(f: &mut MirFn) {
+    let take_vals = collect_take_values(f);
+    if take_vals.is_empty() {
+        return;
+    }
+
+    // Map each SwitchTag arm block -> (scrutinee value, matched tag) when scrutinee is unique take.
+    let mut switch_targets: FxHashMap<crate::ir::BlockId, (ValueId, String)> = FxHashMap::default();
+    for bb in &f.blocks {
+        if let Terminator::SwitchTag {
+            scrutinee, arms, ..
+        } = &bb.term
+            && take_vals.contains(scrutinee)
+        {
+            for (tag, arm_bb) in arms {
+                switch_targets.insert(*arm_bb, (*scrutinee, tag.clone()));
+            }
+        }
+    }
+
+    for bidx in 0..f.blocks.len() {
+        let bid = f.blocks[bidx].id;
+        let Some((scrutinee, ctor)) = switch_targets.get(&bid).cloned() else {
+            continue;
+        };
+        let old = std::mem::take(&mut f.blocks[bidx].insts);
+        f.blocks[bidx].insts = rewrite_reuse_in_block(old, &mut f.value_types, scrutinee, &ctor);
+    }
+}
+
+fn collect_take_values(f: &MirFn) -> FxHashSet<ValueId> {
+    let take_slots: FxHashSet<_> = f
+        .params
+        .iter()
+        .filter(|p| p.ownership == ParamOwnership::OwnedTake)
+        .map(|p| p.slot)
+        .collect();
+    if take_slots.is_empty() {
+        return FxHashSet::default();
+    }
+
+    let mut take_vals: FxHashSet<ValueId> = FxHashSet::default();
+    for bb in &f.blocks {
+        for &(pv, _) in &bb.params {
+            take_vals.insert(pv);
+        }
+        for inst in &bb.insts {
+            let Some(res) = inst.result else {
+                continue;
+            };
+            let is_take_derived = matches!(inst.kind, InstKind::LoadLocal(slot) if take_slots.contains(&slot))
+                || matches!(inst.kind, InstKind::FieldProj { base, .. } | InstKind::Copy(base) if take_vals.contains(&base));
+            if is_take_derived {
+                take_vals.insert(res);
+            }
+        }
+    }
+    take_vals
+}
+
+fn rewrite_reuse_in_block(
+    old: Vec<MirInst>,
+    value_types: &mut Vec<Ty>,
+    scrutinee: ValueId,
+    ctor: &str,
+) -> Vec<MirInst> {
+    let mut rewritten = Vec::with_capacity(old.len() + 1);
+    let mut fused_once = false;
+    for inst in old {
+        if !fused_once
+            && let InstKind::AllocEnum {
+                enum_name,
+                variant,
+                fields,
+            } = inst.kind.clone()
+        {
+            let tok_ty = Ty::Named {
+                name: "ReuseToken".to_owned(),
+                args: Vec::new(),
+            };
+            let tok = ValueId(value_types.len() as u32);
+            value_types.push(tok_ty.clone());
+            rewritten.push(MirInst {
+                result: Some(tok),
+                ty: tok_ty,
+                kind: InstKind::Reset {
+                    scrutinee,
+                    ctor: ctor.to_owned(),
+                },
+                span: inst.span,
+                origin: Provenance::new(PassTag::Perceus, "drop-guided Reset for in-place reuse"),
+            });
+            rewritten.push(MirInst {
+                result: inst.result,
+                ty: inst.ty,
+                kind: InstKind::Reuse {
+                    token: tok,
+                    enum_name,
+                    variant,
+                    fields,
+                },
+                span: inst.span,
+                origin: Provenance::new(PassTag::Perceus, "in-place constructor Reuse"),
+            });
+            fused_once = true;
+        } else {
+            rewritten.push(inst);
+        }
+    }
+    rewritten
+}
+
+fn insert_capsule_detaches(f: &mut MirFn) {
+    let mut need_detach: FxHashSet<ValueId> = FxHashSet::default();
+    for &(val, kind) in &f.capsule_exit_meta {
+        if kind == CapsuleReturnKind::CowDetachRequired {
+            need_detach.insert(val);
+        }
+    }
+    if need_detach.is_empty() {
+        return;
+    }
+
+    for bb in &mut f.blocks {
+        let mut out = Vec::with_capacity(bb.insts.len() + 1);
+        for inst in std::mem::take(&mut bb.insts) {
+            let res = inst.result;
+            let ty = inst.ty.clone();
+            let span = inst.span;
+            out.push(inst);
+            if let Some(v) = res
+                && need_detach.contains(&v)
+            {
+                out.push(MirInst {
+                    result: None,
+                    ty,
+                    kind: InstKind::DetachIfShared { value: v },
+                    span,
+                    origin: Provenance::new(
+                        PassTag::Capsule,
+                        "COW detach guard crossing out of Capsule.lock",
+                    ),
+                });
+            }
+        }
+        bb.insts = out;
+    }
+}
+
+fn insert_perceus_rc(f: &mut MirFn, structs: &FxHashMap<String, Vec<(String, Ty)>>) {
+    let value_states = classify_ownership_states(f, structs);
+    let (owned_consume_counts, escaped_vals) = collect_consumed_and_escaped(f, &value_states);
+
+    let value_types = f.value_types.clone();
+    let is_fip = f.is_fip;
+    for bb in &mut f.blocks {
+        rewrite_block_rc(
+            bb,
+            is_fip,
+            &value_states,
+            &owned_consume_counts,
+            &escaped_vals,
+            structs,
+            &value_types,
+        );
+    }
+}
+
+fn classify_ownership_states(
+    f: &MirFn,
+    structs: &FxHashMap<String, Vec<(String, Ty)>>,
+) -> Vec<OwnershipState> {
+    let mut value_states: Vec<OwnershipState> = f
+        .value_types
+        .iter()
+        .map(|ty| {
+            if local_kind_of(ty, structs) == LocalKind::Unboxed {
+                OwnershipState::Unboxed
+            } else {
+                OwnershipState::OwnedUnique
+            }
+        })
+        .collect();
+
+    let borrow_slots: FxHashSet<_> = f
+        .params
+        .iter()
+        .filter(|p| {
+            matches!(
+                p.ownership,
+                ParamOwnership::BorrowIn | ParamOwnership::BorrowInout
+            )
+        })
+        .map(|p| p.slot)
+        .collect();
+
+    for bb in &f.blocks {
+        for &(pv, ref pty) in &bb.params {
+            if local_kind_of(pty, structs) != LocalKind::Unboxed {
+                value_states[pv.0 as usize] = OwnershipState::Borrowed;
+            }
+        }
+        for inst in &bb.insts {
+            let Some(res) = inst.result else {
+                continue;
+            };
+            if value_states[res.0 as usize] == OwnershipState::Unboxed {
+                continue;
+            }
+            if local_kind_of(&inst.ty, structs) == LocalKind::CapsuleHandle {
+                value_states[res.0 as usize] = OwnershipState::Borrowed;
+                continue;
+            }
+            let is_borrowed = match &inst.kind {
+                InstKind::LoadLocal(slot) => borrow_slots.contains(slot),
+                InstKind::FieldProj { base, .. }
+                | InstKind::IndexProj { base, .. }
+                | InstKind::Copy(base) => value_states[base.0 as usize] == OwnershipState::Borrowed,
+                _ => false,
+            };
+            if is_borrowed {
+                value_states[res.0 as usize] = OwnershipState::Borrowed;
+            }
+        }
+    }
+    value_states
+}
+
+fn collect_consumed_and_escaped(
+    f: &MirFn,
+    value_states: &[OwnershipState],
+) -> (FxHashMap<ValueId, usize>, FxHashSet<ValueId>) {
+    let mut owned_consume_counts: FxHashMap<ValueId, usize> = FxHashMap::default();
+    let mut escaped_vals: FxHashSet<ValueId> = FxHashSet::default();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            match &inst.kind {
+                InstKind::CallDirect { args, .. } => {
+                    for &(mode, av) in args {
+                        if mode == ParamOwnership::OwnedTake
+                            && value_states[av.0 as usize] == OwnershipState::OwnedUnique
+                        {
+                            *owned_consume_counts.entry(av).or_insert(0) += 1;
+                            escaped_vals.insert(av);
+                        }
+                    }
+                }
+                InstKind::AllocStruct { fields, .. } => {
+                    for (_, fv) in fields {
+                        if value_states[fv.0 as usize] == OwnershipState::OwnedUnique {
+                            *owned_consume_counts.entry(*fv).or_insert(0) += 1;
+                            escaped_vals.insert(*fv);
+                        }
+                    }
+                }
+                InstKind::AllocEnum { fields, .. } | InstKind::Reuse { fields, .. } => {
+                    for fv in fields {
+                        if value_states[fv.0 as usize] == OwnershipState::OwnedUnique {
+                            *owned_consume_counts.entry(*fv).or_insert(0) += 1;
+                            escaped_vals.insert(*fv);
+                        }
+                    }
+                }
+                InstKind::Reset { scrutinee, .. } => {
+                    escaped_vals.insert(*scrutinee);
+                }
+                InstKind::DestWrite { value, .. } => {
+                    escaped_vals.insert(*value);
+                }
+                _ => {}
+            }
+        }
+        if let Terminator::Return(Some(rv)) = bb.term {
+            escaped_vals.insert(rv);
+        }
+    }
+    (owned_consume_counts, escaped_vals)
+}
+
+fn rewrite_block_rc(
+    bb: &mut crate::ir::MirBlock,
+    is_fip: bool,
+    value_states: &[OwnershipState],
+    owned_consume_counts: &FxHashMap<ValueId, usize>,
+    escaped_vals: &FxHashSet<ValueId>,
+    structs: &FxHashMap<String, Vec<(String, Ty)>>,
+    value_types: &[Ty],
+) {
+    let mut seen_consumes: FxHashMap<ValueId, usize> = FxHashMap::default();
+    let mut new_insts = Vec::with_capacity(bb.insts.len());
+    let defs_in_block: Vec<(ValueId, Ty, Span, LocalKind)> = bb
+        .insts
+        .iter()
+        .filter_map(|i| {
+            let v = i.result?;
+            let k = local_kind_of(&i.ty, structs);
+            Some((v, i.ty.clone(), i.span, k))
+        })
+        .collect();
+
+    for inst in std::mem::take(&mut bb.insts) {
+        let extra_incs = collect_extra_consumes(
+            &inst.kind,
+            value_states,
+            owned_consume_counts,
+            &mut seen_consumes,
+            structs,
+            value_types,
+        );
+        for (v, ty, kind) in extra_incs {
+            let rc_kind = match kind {
+                LocalKind::SharedAtomic => InstKind::RcIncAtomic(v),
+                _ => InstKind::RcIncLocal(v),
+            };
+            new_insts.push(MirInst {
+                result: None,
+                ty,
+                kind: rc_kind,
+                span: inst.span,
+                origin: Provenance::new(PassTag::Lobster, "RcInc for aliased owned value"),
+            });
+        }
+        new_insts.push(inst);
+    }
+
+    if !is_fip && !bb.is_defer_cleanup {
+        for (v, ty, span, kind) in defs_in_block {
+            if value_states[v.0 as usize] == OwnershipState::OwnedUnique
+                && !escaped_vals.contains(&v)
+                && matches!(
+                    kind,
+                    LocalKind::BoxedAcyclic | LocalKind::CowContainer | LocalKind::SharedAtomic
+                )
+                && !matches!(bb.term, Terminator::Return(Some(rv)) if rv == v)
+                && !is_store_or_param_defined(&new_insts, v)
+            {
+                let dec = if kind == LocalKind::SharedAtomic {
+                    InstKind::RcDecAtomic(v)
+                } else {
+                    InstKind::RcDecLocal(v)
+                };
+                new_insts.push(MirInst {
+                    result: None,
+                    ty,
+                    kind: dec,
+                    span,
+                    origin: Provenance::new(PassTag::Perceus, "drop unused owned temporary"),
+                });
+            }
+        }
+    }
+    bb.insts = new_insts;
+}
+
+fn is_store_or_param_defined(insts: &[MirInst], val: ValueId) -> bool {
+    insts.iter().any(|i| match &i.kind {
+        InstKind::StoreLocal(_, v) | InstKind::Copy(v) => *v == val,
+        InstKind::LoadLocal(_) => i.result == Some(val),
+        _ => false,
+    })
+}
+
+fn collect_extra_consumes(
+    kind: &InstKind,
+    states: &[OwnershipState],
+    totals: &FxHashMap<ValueId, usize>,
+    seen: &mut FxHashMap<ValueId, usize>,
+    structs: &FxHashMap<String, Vec<(String, Ty)>>,
+    value_types: &[Ty],
+) -> Vec<(ValueId, Ty, LocalKind)> {
+    let mut targets = Vec::new();
+    match kind {
+        InstKind::CallDirect { args, .. } => {
+            for &(m, v) in args {
+                if m == ParamOwnership::OwnedTake {
+                    targets.push(v);
+                }
+            }
+        }
+        InstKind::AllocStruct { fields, .. } => {
+            for (_, v) in fields {
+                targets.push(*v);
+            }
+        }
+        InstKind::AllocEnum { fields, .. } | InstKind::Reuse { fields, .. } => {
+            targets.extend(fields.iter().copied());
+        }
+        _ => {}
+    }
+
+    let mut out = Vec::new();
+    for v in targets {
+        if states.get(v.0 as usize).copied() != Some(OwnershipState::OwnedUnique) {
+            continue;
+        }
+        let total = totals.get(&v).copied().unwrap_or(0);
+        let cnt = seen.entry(v).or_insert(0);
+        *cnt += 1;
+        if *cnt < total {
+            let ty = value_types.get(v.0 as usize).cloned().unwrap_or(Ty::Error);
+            let lk = local_kind_of(&ty, structs);
+            if matches!(
+                lk,
+                LocalKind::BoxedAcyclic | LocalKind::CowContainer | LocalKind::SharedAtomic
+            ) {
+                out.push((v, ty, lk));
+            }
+        }
+    }
+    out
+}

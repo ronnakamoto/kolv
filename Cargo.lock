@@ -74,6 +74,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "kolv-mir"
+version = "0.1.0"
+dependencies = [
+ "kolv-cap",
+ "kolv-db",
+ "kolv-diag",
+ "kolv-hir",
+ "kolv-span",
+ "kolv-syntax",
+ "kolv-types",
+ "rustc-hash",
+ "serde",
+]
+
+[[package]]
 name = "kolv-span"
 version = "0.1.0"
 dependencies = [
