@@ -10,6 +10,9 @@ members = [
     "crates/kolv-types",
     "crates/kolv-cap",
     "crates/kolv-mir",
+    "crates/kolv-ksum",
+    "crates/kolv-explain",
+    "crates/kolv-cli",
     "runtime/kolv-rt-core",
     "runtime/kolv-rt-sched",
 ]
@@ -30,9 +33,14 @@ kolv-hir = { path = "crates/kolv-hir" }
 kolv-types = { path = "crates/kolv-types" }
 kolv-cap = { path = "crates/kolv-cap" }
 kolv-mir = { path = "crates/kolv-mir" }
+kolv-ksum = { path = "crates/kolv-ksum" }
+kolv-explain = { path = "crates/kolv-explain" }
 kolv-rt-core = { path = "runtime/kolv-rt-core" }
 kolv-rt-sched = { path = "runtime/kolv-rt-sched" }
 
+bincode = "1.3"
+blake2 = "0.10"
+clap = "4.6"
 parking_lot = "0.12"
 rustc-hash = "2.1"
 serde = { version = "1.0", features = ["derive"] }

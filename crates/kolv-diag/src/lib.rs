@@ -109,6 +109,7 @@ pub mod codes {
     pub const E0405_ESCAPING_HANDLER: ErrorCode = ErrorCode::err(405);
     pub const E0501_FIP_ALLOCATION: ErrorCode = ErrorCode::err(501);
     pub const E0601_CONCURRENT_ALIAS_MUT: ErrorCode = ErrorCode::err(601);
+    pub const E0801_CORRUPT_KSUM: ErrorCode = ErrorCode::err(801);
     pub const N0301_VALUE_COPY_HINT: ErrorCode = ErrorCode::note(301);
 }
 

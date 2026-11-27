@@ -13,6 +13,10 @@ A statically typed, AOT-compiled programming language built on Mutable Value Sem
 - `crates/kolv-types` — Bidirectional local typechecker, trait coherence, and match exhaustiveness.
 - `crates/kolv-cap` — Second-class borrow exclusivity, System Capless captures, `Capsule` detach analysis, and `@fip` verification.
 - `crates/kolv-mir` — Typed SSA MIR, monomorphization, DPS, TRMC, Lobster ownership inference, Perceus RC/reuse, and structural verifier.
+- `crates/kolv-ksum` — Versioned `.ksum` binary module summaries, interprocedural RC elision metadata, and content-addressed CGU cache.
+- `crates/kolv-explain` — Machine- and human-readable ownership, RC, `@fip`, DPS, TRMC, and `Capsule` detach diagnostics (`kolv explain`).
+- `crates/kolv-cli` — Unified compiler CLI (`kolv build`, `check`, `fmt`, `explain`, `clean`, `test`).
+- `benchmarks/compile_scale/` — Synthetic multi-module workspace generator and incremental compile benchmark harness.
 - `runtime/kolv-rt-core` — Zero-runtime `#![no_std]` C-ABI core (headers, allocator hooks, COW detach, foreign buffer views).
 - `runtime/kolv-rt-sched` — Opt-in structured concurrency pool, `Capsule[T]`, `Channel[T]`, and lexical capability handler stacks.
 - `stdlib/` — Foundational Kolv libraries (`core`, `collections`, `arena`, `sync`).

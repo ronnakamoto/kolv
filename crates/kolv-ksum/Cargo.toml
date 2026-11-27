@@ -1,0 +1,21 @@
+[package]
+name = "kolv-ksum"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bincode.workspace = true
+blake2.workspace = true
+kolv-cap.workspace = true
+kolv-diag.workspace = true
+kolv-hir.workspace = true
+kolv-mir.workspace = true
+kolv-span.workspace = true
+kolv-syntax.workspace = true
+kolv-types.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

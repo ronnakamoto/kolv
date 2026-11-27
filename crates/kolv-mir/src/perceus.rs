@@ -6,8 +6,8 @@ use kolv_types::Ty;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ir::{
-    InstKind, LocalKind, MirFn, MirInst, MirModule, ParamOwnership, PassTag, Provenance,
-    Terminator, ValueId, local_kind_of,
+    ExternalFnSummary, InstKind, LocalKind, MirFn, MirInst, MirModule, ParamOwnership, PassTag,
+    Provenance, Terminator, ValueId, local_kind_of,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,9 +19,45 @@ enum OwnershipState {
 
 /// Executes Lobster ownership inference, Perceus `Reset`/`Reuse` fusion, and `DetachIfShared`.
 pub fn run_lobster_and_perceus(module: &mut MirModule) {
+    run_lobster_and_perceus_with_summaries(module, &[]);
+}
+
+/// Executes Perceus & Lobster passes informed by cross-module `.ksum` callee summaries.
+pub fn run_lobster_and_perceus_with_summaries(
+    module: &mut MirModule,
+    external: &[ExternalFnSummary],
+) {
     let structs = module.structs.clone();
+    let ext_map: FxHashMap<&str, &ExternalFnSummary> =
+        external.iter().map(|s| (s.fn_name.as_str(), s)).collect();
     for f in &mut module.functions {
+        apply_external_call_ownerships(f, &ext_map);
         process_fn(f, &structs);
+    }
+}
+
+fn apply_external_call_ownerships(f: &mut MirFn, ext_map: &FxHashMap<&str, &ExternalFnSummary>) {
+    if ext_map.is_empty() {
+        return;
+    }
+    for bb in &mut f.blocks {
+        for inst in &mut bb.insts {
+            if let InstKind::CallDirect { callee, args } = &mut inst.kind
+                && let Some(ext) = ext_map.get(callee.as_str())
+            {
+                for (i, (mode, _)) in args.iter_mut().enumerate() {
+                    if let Some(&summary_mode) = ext.param_ownerships.get(i) {
+                        *mode = summary_mode;
+                    }
+                }
+                if ext.reads_only || ext.is_fip {
+                    inst.origin = Provenance::new(
+                        PassTag::Perceus,
+                        format!("cross-module `{callee}` summary elision"),
+                    );
+                }
+            }
+        }
     }
 }
 

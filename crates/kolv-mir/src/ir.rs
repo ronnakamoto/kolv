@@ -37,12 +37,26 @@ pub enum LocalKind {
 }
 
 /// Ownership mode recorded at MIR parameter and call boundaries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ParamOwnership {
     BorrowIn,
     BorrowInout,
     OwnedTake,
     DestOut,
+}
+
+/// Cross-module function optimization and ownership summary imported from `.ksum`.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ExternalFnSummary {
+    pub fn_name: String,
+    pub param_ownerships: Vec<ParamOwnership>,
+    pub reads_only: bool,
+    pub returns_fresh_unique: bool,
+    pub capsule_detach_required: bool,
+    pub is_fip: bool,
+    pub uses_trmc: bool,
+    pub uses_dps: bool,
 }
 
 impl From<PassMode> for ParamOwnership {

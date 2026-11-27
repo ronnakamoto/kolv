@@ -18,9 +18,9 @@ use kolv_span::FileId;
 use kolv_types::{TypecheckResult, typecheck_hir, typecheck_module};
 
 pub use ir::{
-    BlockId, InstKind, Layout, LocalKind, LocalSlot, LocalSlotInfo, MirBlock, MirFn, MirInst,
-    MirModule, MirParam, MirVtable, ParamOwnership, PassTag, Provenance, Terminator, ValueId,
-    layout_of, local_kind_of,
+    BlockId, ExternalFnSummary, InstKind, Layout, LocalKind, LocalSlot, LocalSlotInfo, MirBlock,
+    MirFn, MirInst, MirModule, MirParam, MirVtable, ParamOwnership, PassTag, Provenance,
+    Terminator, ValueId, layout_of, local_kind_of,
 };
 pub use stats::{ExplainSite, ExplainStats, FnExplainStats};
 pub use verify::{MirVerifyError, verify_module as verify_mir_module};
@@ -40,10 +40,21 @@ pub fn lower_and_optimize_mir(
     types: &TypecheckResult,
     safety: &CapCheckResult,
 ) -> MirModule {
+    lower_and_optimize_mir_with_summaries(hir, imports, types, safety, &[])
+}
+
+/// Lowers checked HIR using imported `.ksum` callee summaries for cross-module RC elision.
+pub fn lower_and_optimize_mir_with_summaries(
+    hir: &HirModule,
+    imports: &[&ModuleInterface],
+    types: &TypecheckResult,
+    safety: &CapCheckResult,
+    external_summaries: &[ExternalFnSummary],
+) -> MirModule {
     let mut mir = lower::lower_hir_to_mir(hir, imports, types, safety);
     mono::monomorphize_and_devirtualize(&mut mir);
     dps_trmc::run_dps_and_trmc(&mut mir);
-    perceus::run_lobster_and_perceus(&mut mir);
+    perceus::run_lobster_and_perceus_with_summaries(&mut mir, external_summaries);
 
     #[cfg(debug_assertions)]
     if let Err(errs) = verify::verify_module(&mir) {

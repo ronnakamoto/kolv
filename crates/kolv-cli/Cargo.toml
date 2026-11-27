@@ -1,0 +1,27 @@
+[package]
+name = "kolv-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kolv"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+kolv-cap.workspace = true
+kolv-db.workspace = true
+kolv-diag.workspace = true
+kolv-explain.workspace = true
+kolv-fmt.workspace = true
+kolv-hir.workspace = true
+kolv-ksum.workspace = true
+kolv-mir.workspace = true
+kolv-span.workspace = true
+kolv-syntax.workspace = true
+kolv-types.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
