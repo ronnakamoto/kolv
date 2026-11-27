@@ -1,0 +1,13 @@
+[package]
+name = "kolv-syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kolv-db.workspace = true
+kolv-diag.workspace = true
+kolv-span.workspace = true
+
+[lints]
+workspace = true

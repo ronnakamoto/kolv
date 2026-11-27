@@ -1,0 +1,21 @@
+bundle Vec[T].at(idx: Int):
+    in    -> in T
+    inout -> inout T
+    take  -> T
+
+fn append_metric(table: inout Map[Str, Vec[F64]], key: in Str, val: F64):
+    table.entry(key, default: Vec.new()).push(val)  # `inout` projection — zero deep copy
+
+fn matmul(a: in Slice[F64], b: in Slice[F64], out: inout Slice[F64], n: Int):
+    # Zero RC traffic, zero heap allocation, unboxed SIMD-friendly loops
+    for i in 0..n:
+        for k in 0..n:
+            let aik = a[i * n + k]
+            for j in 0..n:
+                out[i * n + j] += aik * b[k * n + j]
+
+@fip
+fn mirror(take tree: Tree) -> Tree:
+    match tree:
+        Leaf(v)    => Leaf(v)                        # in-place constructor reuse verified
+        Node(l, r) => Node(mirror(take r), mirror(take l))

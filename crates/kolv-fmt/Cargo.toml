@@ -1,0 +1,13 @@
+[package]
+name = "kolv-fmt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kolv-span.workspace = true
+kolv-syntax.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

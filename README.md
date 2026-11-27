@@ -7,6 +7,8 @@ A statically typed, AOT-compiled programming language built on Mutable Value Sem
 - `crates/kolv-span` — Source positions, UTF-8 line/column mapping, and identifier interning.
 - `crates/kolv-diag` — Structured compiler diagnostics, concept tags, and machine-applicable quick-fixes.
 - `crates/kolv-db` — Incremental red-green query database backing CLI and IDE tooling.
+- `crates/kolv-syntax` — Indentation-sensitive lexer, lossless CST/AST, and recovery parser.
+- `crates/kolv-fmt` — Canonical lossless CST formatter (`kolv fmt`).
 
 ## Building & Testing
 

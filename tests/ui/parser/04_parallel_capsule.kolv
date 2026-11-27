@@ -1,0 +1,16 @@
+fn parallel_dot(xs: in Slice[F64], ys: in Slice[F64]) -> F64:
+    let mid = xs.len() / 2
+    return parallel.scope(|s|
+        let left = s.fork(|| dot(xs[..mid], ys[..mid]))
+        let right = s.fork(|| dot(xs[mid..], ys[mid..]))
+        left.join() + right.join()
+    )
+
+let hits = Shared.new(Capsule.new(Map[Str, Int].new()))
+
+fn record_hit(hits: in Shared[Capsule[Map[Str, Int]]], key: in Str) -> Int:
+    return hits.lock(|m: inout Map[Str, Int]|
+        let count = m.entry(key, default: 0) + 1
+        m[key] = count
+        return count  # unboxed Int returns zero-copy
+    )

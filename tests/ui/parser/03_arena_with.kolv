@@ -1,0 +1,27 @@
+struct Node:
+    label: Str
+    edges: Vec[Id[Node]]
+
+enum Tree:
+    Leaf(Int)
+    Node(Tree, Tree)
+
+trait Drawable:
+    fn draw(in self, canvas: inout Canvas)
+
+fn render_all(items: in Vec[dyn Drawable], on_done: esc fn(Int) -> ()):
+    on_done(items.len())
+
+fn link_cycle(g: inout Arena[Node]):
+    let a = g.insert(Node(label: "A", edges: Vec.new()))
+    let b = g.insert(Node(label: "B", edges: Vec.new()))
+    g[a].edges.push(b)
+    g[b].edges.push(a)  # Deterministic, serializable, Send-safe, zero cycle collector
+
+fn total_degree(g: in Arena[Node]) -> Int:
+    return g.view(|v| v.fold(0, |acc, n| acc + n.edges.len()))  # bounds/gen checks hoisted out
+
+fn write_record(path: in Str, bytes: in Slice[U8]) -> Result[(), IoError]:
+    with file = File.create(path)?:
+        defer file.flush()?
+        file.write_all(bytes)?

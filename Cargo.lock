@@ -41,11 +41,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "kolv-fmt"
+version = "0.1.0"
+dependencies = [
+ "kolv-span",
+ "kolv-syntax",
+ "thiserror",
+]
+
+[[package]]
 name = "kolv-span"
 version = "0.1.0"
 dependencies = [
  "rustc-hash",
  "serde",
+]
+
+[[package]]
+name = "kolv-syntax"
+version = "0.1.0"
+dependencies = [
+ "kolv-db",
+ "kolv-diag",
+ "kolv-span",
 ]
 
 [[package]]
