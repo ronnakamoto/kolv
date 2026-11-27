@@ -107,12 +107,12 @@ fn try_trmc_transform(f: &mut MirFn) {
         default_bb,
     };
 
-    // Done block returns the assembled root destination.
+    // Done block loads and returns the assembled root destination.
     let final_copy = alloc_value(f, ret_ty.clone());
     f.blocks[done_bb.0 as usize].insts.push(MirInst {
         result: Some(final_copy),
         ty: ret_ty.clone(),
-        kind: InstKind::Copy(root_hole),
+        kind: InstKind::DestLoad(root_hole),
         span,
         origin: Provenance::new(PassTag::Trmc, "return TRMC assembled root"),
     });
@@ -144,8 +144,8 @@ fn try_trmc_transform(f: &mut MirFn) {
 struct TrmcCandidate {
     call_idx: usize,
     alloc_idx: usize,
+    hole_field_idx: u32,
     next_arg: ValueId,
-    call_result: ValueId,
     alloc_result: ValueId,
 }
 
@@ -166,13 +166,13 @@ fn find_trmc_candidate(bb: &MirBlock, fn_name: &str) -> Option<TrmcCandidate> {
             && let Some(alloc_res) = inst.result
         {
             // Prefer last recursive field argument as tail loop continuation.
-            for &fv in fields.iter().rev() {
+            for (field_idx, &fv) in fields.iter().enumerate().rev() {
                 if let Some(&(call_idx, next_arg)) = call_map.get(&fv) {
                     return Some(TrmcCandidate {
                         call_idx,
                         alloc_idx,
+                        hole_field_idx: field_idx as u32,
                         next_arg,
-                        call_result: fv,
                         alloc_result: alloc_res,
                     });
                 }
@@ -194,26 +194,29 @@ fn rewrite_recursive_arm(
     ret_ty: &Ty,
 ) {
     let span = f.blocks[arm_bb.0 as usize].insts[cand.alloc_idx].span;
-    let slot_inst = MirInst {
-        result: Some(next_hole),
-        ty: ret_ty.clone(),
-        kind: InstKind::DestSlot { ty: ret_ty.clone() },
+    let placeholder = alloc_value(f, Ty::Int);
+    let ph_inst = MirInst {
+        result: Some(placeholder),
+        ty: Ty::Int,
+        kind: InstKind::ConstInt(0),
         span,
-        origin: Provenance::new(PassTag::Trmc, "TRMC child hole slot"),
+        origin: Provenance::new(PassTag::Trmc, "TRMC unpatched child hole placeholder"),
     };
 
-    // Replace AllocEnum's tail field argument with next_hole and emit DestWrite + tail Goto.
+    // Patch AllocEnum field with placeholder, link node into parent hole, and pass field address as next_hole.
     let bb = &mut f.blocks[arm_bb.0 as usize];
-    if let InstKind::AllocEnum { fields, .. } = &mut bb.insts[cand.alloc_idx].kind {
-        for fv in fields {
-            if *fv == cand.call_result {
-                *fv = next_hole;
-            }
-        }
+    if let InstKind::AllocEnum { fields, .. } = &mut bb.insts[cand.alloc_idx].kind
+        && let Some(fv) = fields.get_mut(cand.hole_field_idx as usize)
+    {
+        *fv = placeholder;
     }
-    bb.insts.insert(cand.alloc_idx, slot_inst);
-    // Shift call_idx if slot_inst was inserted before it (call_idx < alloc_idx).
-    bb.insts.remove(cand.call_idx);
+    bb.insts.insert(cand.alloc_idx, ph_inst);
+    let rm_idx = if cand.call_idx < cand.alloc_idx {
+        cand.call_idx
+    } else {
+        cand.call_idx + 1
+    };
+    bb.insts.remove(rm_idx);
     bb.insts.push(MirInst {
         result: None,
         ty: Ty::Unit,
@@ -225,6 +228,16 @@ fn rewrite_recursive_arm(
         span,
         origin: Provenance::new(PassTag::Trmc, "write TRMC constructor into parent hole"),
     });
+    bb.insts.push(MirInst {
+        result: Some(next_hole),
+        ty: ret_ty.clone(),
+        kind: InstKind::DestFieldAddr {
+            base: cand.alloc_result,
+            field_offset: cand.hole_field_idx,
+        },
+        span,
+        origin: Provenance::new(PassTag::Trmc, "compute TRMC child hole address"),
+    });
     bb.term = Terminator::Goto {
         target: loop_bb,
         args: vec![cand.next_arg, next_hole],
@@ -235,6 +248,7 @@ fn rewrite_base_arm(f: &mut MirFn, arm_bb: BlockId, hole_param: ValueId, done_bb
     let bb = &mut f.blocks[arm_bb.0 as usize];
     let ret_arg = match &bb.term {
         Terminator::Goto { args, .. } => args.first().copied(),
+        Terminator::Return(Some(val)) => Some(*val),
         _ => None,
     };
     if let Some(val) = ret_arg {
@@ -481,6 +495,8 @@ fn replace_val_in_inst(kind: &mut InstKind, old: ValueId, new: ValueId) {
         InstKind::Copy(v)
         | InstKind::Unary { val: v, .. }
         | InstKind::FieldProj { base: v, .. }
+        | InstKind::DestFieldAddr { base: v, .. }
+        | InstKind::DestLoad(v)
         | InstKind::MakeDynObject { value: v, .. }
         | InstKind::Reset { scrutinee: v, .. } => sub(v),
         InstKind::CallDirect { args, .. } => {

@@ -1,0 +1,24 @@
+enum Tree:
+    Leaf(Int)
+    Node(Tree, Tree)
+
+fn build_tree(depth: Int, v: Int) -> Tree:
+    if depth <= 0:
+        return Leaf(v)
+    return Node(build_tree(depth - 1, v * 2), build_tree(depth - 1, v * 2 + 1))
+
+@fip
+fn mirror(take t: Tree) -> Tree:
+    match t:
+        Leaf(v) => Leaf(v)
+        Node(l, r) => Node(mirror(take r), mirror(take l))
+
+fn leftmost(t: in Tree) -> Int:
+    match t:
+        Leaf(v) => v
+        Node(l, _r) => leftmost(l)
+
+fn rightmost(t: in Tree) -> Int:
+    match t:
+        Leaf(v) => v
+        Node(_l, r) => rightmost(r)

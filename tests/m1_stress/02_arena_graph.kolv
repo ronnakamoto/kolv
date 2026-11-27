@@ -1,0 +1,19 @@
+struct GraphNode:
+    id: Int
+    next_idx: Int
+    gen: Int
+
+fn sum_arena_nodes(g: in Arena[GraphNode]) -> Int:
+    return g.view(|v: in ArenaView[GraphNode]| v.fold(0, |acc: Int, node: in GraphNode| acc + node.id))
+
+fn walk_cycle_50k(next_ids: in Slice[Int], gens: in Slice[Int], expected_gen: Int, n: Int) -> Int:
+    var cur: Int = 0
+    var total: Int = 0
+    for step in 0..n:
+        if gens[cur] != expected_gen:
+            return -1
+        total += cur
+        cur = next_ids[cur]
+    if cur != 0:
+        return -2
+    return total

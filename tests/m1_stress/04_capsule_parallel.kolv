@@ -1,0 +1,22 @@
+fn worker_kernel(tid: Int, iter: Int) -> Int:
+    return (tid + 1) * (iter + 1)
+
+fn copy_from_capsule(cap: in Shared[Capsule[Map[Str, Str]]], key: in Str) -> Str:
+    return cap.lock(|m: inout Map[Str, Str]|
+        return m[key]
+    )
+
+fn take_from_capsule(cap: in Shared[Capsule[Map[Str, Str]]], key: in Str) -> Str:
+    return cap.lock(|m: inout Map[Str, Str]|
+        let v = m[key]
+        return take v
+    )
+
+fn parallel_batch(cap: in Shared[Capsule[Map[Str, Str]]], k1: in Str, k2: in Str) -> Int:
+    return parallel.scope(|s|
+        let a = s.fork(|| copy_from_capsule(cap, k1))
+        let b = s.fork(|| take_from_capsule(cap, k2))
+        let _x = a.join()
+        let _y = b.join()
+        return 2
+    )

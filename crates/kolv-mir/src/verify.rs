@@ -353,6 +353,8 @@ fn collect_inst_uses(kind: &InstKind, out: &mut Vec<ValueId>) {
         | InstKind::StoreLocal(_, v)
         | InstKind::Unary { val: v, .. }
         | InstKind::FieldProj { base: v, .. }
+        | InstKind::DestFieldAddr { base: v, .. }
+        | InstKind::DestLoad(v)
         | InstKind::MakeDynObject { value: v, .. }
         | InstKind::RcIncLocal(v)
         | InstKind::RcDecLocal(v)

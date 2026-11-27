@@ -1,0 +1,14 @@
+fn bump_row(row: inout Vec[Int], col: Int, delta: Int):
+    row[col] = row[col] + delta
+
+fn mutate_nested(grid: inout Vec[Vec[Int]], iters: Int) -> Int:
+    for step in 0..iters:
+        let r = step % 4
+        let c = (step / 4) % 4
+        bump_row(grid[r], c, 1)
+    var total: Int = 0
+    for r in 0..4:
+        let row = grid[r]
+        for c in 0..4:
+            total += row[c]
+    return total

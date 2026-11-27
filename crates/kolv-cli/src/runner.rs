@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use kolv_cap::check_module_safety;
+use kolv_codegen_cranelift::{JitEngine, JitResult, emit_aot_object};
 use kolv_diag::{Diagnostic, DiagnosticRenderer, JsonRenderer, Severity, TerminalRenderer};
 use kolv_explain::{explain_source, render_json as render_explain_json, render_text};
 use kolv_fmt::format_source;
@@ -172,6 +173,7 @@ pub fn run_build(
     emit: &str,
     cache_dir: Option<&Path>,
     explain_cache: bool,
+    out_path: Option<&Path>,
 ) -> CliOutcome {
     let Ok(files) = collect_kolv_files(&[target.to_path_buf()]) else {
         return CliOutcome {
@@ -196,6 +198,7 @@ pub fn run_build(
     let mut dep_hashes: Vec<(String, u64)> = Vec::new();
     let mut all_diags: Vec<Diagnostic> = Vec::new();
     let mut stdout = String::new();
+    let mut stderr = String::new();
 
     for file in &files {
         let Ok(src) = fs::read_to_string(file) else {
@@ -229,12 +232,15 @@ pub fn run_build(
             );
         }
 
-        let (summary_hash, ext_added) = if let Some(ksum) = cached {
+        let (summary_hash, ext_added) = if emit == "ksum"
+            && let Some(ksum) = cached
+        {
             let ext = ksum.to_external_summaries();
             let sh = ksum.header.summary_hash;
             (sh, ext)
         } else {
             compile_and_cache_module(
+                file,
                 &mod_name,
                 &src,
                 &lowered.module,
@@ -243,7 +249,9 @@ pub fn run_build(
                 fp,
                 &cache,
                 emit,
+                out_path,
                 &mut stdout,
+                &mut stderr,
                 &mut all_diags,
             )
         };
@@ -256,8 +264,9 @@ pub fn run_build(
         }
     }
 
-    let has_err = all_diags.iter().any(|d| d.severity == Severity::Error);
-    let stderr = render_diagnostics(&sm, &all_diags, false);
+    let has_err = all_diags.iter().any(|d| d.severity == Severity::Error) || !stderr.is_empty();
+    let diag_str = render_diagnostics(&sm, &all_diags, false);
+    stderr.push_str(&diag_str);
     CliOutcome {
         exit_code: i32::from(has_err),
         stdout,
@@ -267,6 +276,7 @@ pub fn run_build(
 
 #[allow(clippy::too_many_arguments)]
 fn compile_and_cache_module(
+    source_path: &Path,
     mod_name: &str,
     src: &str,
     hir: &HirModule,
@@ -275,7 +285,9 @@ fn compile_and_cache_module(
     fp: u64,
     cache: &CguCache,
     emit: &str,
+    out_path: Option<&Path>,
     stdout: &mut String,
+    stderr: &mut String,
     all_diags: &mut Vec<Diagnostic>,
 ) -> (u64, Vec<ExternalFnSummary>) {
     let iface_refs: Vec<&ModuleInterface> = dep_ifaces.iter().collect();
@@ -287,6 +299,30 @@ fn compile_and_cache_module(
 
     if emit == "mir" {
         stdout.push_str(&mir.dump());
+    } else if emit == "clif" || emit == "obj" {
+        match emit_aot_object(mod_name, &mir) {
+            Ok(artifact) => {
+                if emit == "clif" {
+                    stdout.push_str(&artifact.clif_ir);
+                } else {
+                    let obj_dest =
+                        out_path.map_or_else(|| source_path.with_extension("o"), Path::to_path_buf);
+                    if let Err(err) = fs::write(&obj_dest, &artifact.object_bytes) {
+                        let _ = writeln!(stderr, "failed writing {}: {err}", obj_dest.display());
+                    } else {
+                        let _ = writeln!(
+                            stdout,
+                            "emitted {} ({} bytes)",
+                            obj_dest.display(),
+                            artifact.object_bytes.len()
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                let _ = writeln!(stderr, "cranelift codegen error in {mod_name}: {err}");
+            }
+        }
     }
 
     let ksum = build_ksum(mod_name, src, hir, &types, &safety, &mir, &stats);
@@ -300,6 +336,59 @@ fn compile_and_cache_module(
     all_diags.extend(types.diagnostics);
     all_diags.extend(safety.diagnostics);
     (summary_hash, ext)
+}
+
+/// JIT-compiles `file` and invokes `fn_name` (defaulting to `"main"`).
+pub fn run_file(file: &Path, fn_name: Option<&str>) -> CliOutcome {
+    let Ok(src) = fs::read_to_string(file) else {
+        return CliOutcome {
+            exit_code: 1,
+            stderr: format!("cannot read {}\n", file.display()),
+            ..CliOutcome::default()
+        };
+    };
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file(file.display().to_string(), src.clone());
+    let lowered = lower_source(fid, &src);
+    let types = typecheck_hir(&lowered.module, &[]);
+    let safety = check_module_safety(&lowered.module, &types);
+
+    let mut all_diags = lowered.diagnostics;
+    all_diags.extend(types.diagnostics.clone());
+    all_diags.extend(safety.diagnostics.clone());
+    if all_diags.iter().any(|d| d.severity == Severity::Error) {
+        return CliOutcome {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: render_diagnostics(&sm, &all_diags, false),
+        };
+    }
+
+    let mir = lower_and_optimize_mir_with_summaries(&lowered.module, &[], &types, &safety, &[]);
+    let entry = fn_name.unwrap_or("main");
+    let jit = match JitEngine::compile(&mir) {
+        Ok(engine) => engine,
+        Err(err) => {
+            return CliOutcome {
+                exit_code: 1,
+                stderr: format!("JIT compile failed: {err}\n"),
+                ..CliOutcome::default()
+            };
+        }
+    };
+    match jit.call_main(entry) {
+        Ok(JitResult::Unit) => CliOutcome::default(),
+        Ok(val) => CliOutcome {
+            exit_code: 0,
+            stdout: format!("{val}\n"),
+            stderr: String::new(),
+        },
+        Err(err) => CliOutcome {
+            exit_code: 1,
+            stderr: format!("execution failed: {err}\n"),
+            ..CliOutcome::default()
+        },
+    }
 }
 
 pub fn run_clean(cache_dir: &Path) -> CliOutcome {

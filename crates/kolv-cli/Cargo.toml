@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 kolv-cap.workspace = true
+kolv-codegen-cranelift.workspace = true
 kolv-db.workspace = true
 kolv-diag.workspace = true
 kolv-explain.workspace = true

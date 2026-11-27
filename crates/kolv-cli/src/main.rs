@@ -1,5 +1,6 @@
 //! Kolv compiler command-line entrypoint.
 
+mod repl;
 mod runner;
 
 use std::path::PathBuf;
@@ -51,31 +52,18 @@ fn cli() -> Command {
                         .value_parser(clap::value_parser!(PathBuf)),
                 ),
         )
+        .subcommand(build_subcommand())
         .subcommand(
-            Command::new("build")
-                .about("Lower, verify, and cache module summaries / MIR")
+            Command::new("run")
+                .about("JIT-compile and run a Kolv source file natively via Cranelift")
+                .arg(Arg::new("fn").long("fn").value_name("NAME"))
                 .arg(
-                    Arg::new("emit")
-                        .long("emit")
-                        .default_value("ksum")
-                        .value_parser(["mir", "ksum"]),
-                )
-                .arg(
-                    Arg::new("cache-dir")
-                        .long("cache-dir")
-                        .value_parser(clap::value_parser!(PathBuf)),
-                )
-                .arg(
-                    Arg::new("explain-cache")
-                        .long("explain-cache")
-                        .action(ArgAction::SetTrue),
-                )
-                .arg(
-                    Arg::new("path")
+                    Arg::new("file")
                         .required(true)
                         .value_parser(clap::value_parser!(PathBuf)),
                 ),
         )
+        .subcommand(Command::new("repl").about("Launch the interactive Kolv JIT REPL"))
         .subcommand(
             Command::new("clean")
                 .about("Remove cached `.ksum` / CGU build artifacts")
@@ -93,6 +81,39 @@ fn cli() -> Command {
                     .required(true)
                     .value_parser(clap::value_parser!(PathBuf)),
             ),
+        )
+}
+
+fn build_subcommand() -> Command {
+    Command::new("build")
+        .about("Lower, verify, and emit Cranelift objects, CLIF IR, MIR, or `.ksum`")
+        .arg(
+            Arg::new("emit")
+                .long("emit")
+                .default_value("ksum")
+                .value_parser(["mir", "ksum", "clif", "obj"]),
+        )
+        .arg(
+            Arg::new("out")
+                .short('o')
+                .long("out")
+                .value_name("FILE")
+                .value_parser(clap::value_parser!(PathBuf)),
+        )
+        .arg(
+            Arg::new("cache-dir")
+                .long("cache-dir")
+                .value_parser(clap::value_parser!(PathBuf)),
+        )
+        .arg(
+            Arg::new("explain-cache")
+                .long("explain-cache")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("path")
+                .required(true)
+                .value_parser(clap::value_parser!(PathBuf)),
         )
 }
 
@@ -130,9 +151,18 @@ fn main() -> ExitCode {
                 .get_one::<PathBuf>("path")
                 .map_or_else(|| std::path::Path::new("."), PathBuf::as_path);
             let emit = m.get_one::<String>("emit").map_or("ksum", String::as_str);
+            let out_path = m.get_one::<PathBuf>("out").map(PathBuf::as_path);
             let cache_dir = m.get_one::<PathBuf>("cache-dir").map(PathBuf::as_path);
-            runner::run_build(path, emit, cache_dir, m.get_flag("explain-cache"))
+            runner::run_build(path, emit, cache_dir, m.get_flag("explain-cache"), out_path)
         }
+        Some(("run", m)) => {
+            let file = m
+                .get_one::<PathBuf>("file")
+                .map_or_else(|| std::path::Path::new(""), PathBuf::as_path);
+            let fn_name = m.get_one::<String>("fn").map(String::as_str);
+            runner::run_file(file, fn_name)
+        }
+        Some(("repl", _)) => repl::run_repl_stdio(),
         Some(("clean", m)) => {
             let cache_dir = m.get_one::<PathBuf>("cache-dir").map_or_else(
                 || std::path::Path::new(".kolv/cache/host/cranelift"),
@@ -182,11 +212,11 @@ mod tests {
         assert_eq!(val["functions"][0]["rc_ops"], 0);
 
         let cache_dir = root.join("cache");
-        let cold = runner::run_build(&root, "ksum", Some(&cache_dir), true);
+        let cold = runner::run_build(&root, "ksum", Some(&cache_dir), true, None);
         assert_eq!(cold.exit_code, 0, "{}", cold.stderr);
         assert!(cold.stdout.contains("hit=false"), "{}", cold.stdout);
 
-        let warm = runner::run_build(&root, "ksum", Some(&cache_dir), true);
+        let warm = runner::run_build(&root, "ksum", Some(&cache_dir), true, None);
         assert_eq!(warm.exit_code, 0, "{}", warm.stderr);
         assert!(warm.stdout.contains("hit=true"), "{}", warm.stdout);
 
@@ -194,15 +224,64 @@ mod tests {
         assert_eq!(cleaned.exit_code, 0);
         assert!(cleaned.stdout.contains("removed 1"));
 
+        let clif_out = runner::run_build(&file, "clif", Some(&cache_dir), false, None);
+        assert_eq!(clif_out.exit_code, 0, "{}", clif_out.stderr);
+        assert!(clif_out.stdout.contains("function"), "{}", clif_out.stdout);
+
+        let obj_path = root.join("sample.o");
+        let obj_out = runner::run_build(&file, "obj", Some(&cache_dir), false, Some(&obj_path));
+        assert_eq!(obj_out.exit_code, 0, "{}", obj_out.stderr);
+        assert!(obj_path.exists());
+        assert_ne!(std::fs::metadata(&obj_path).expect("meta").len(), 0);
+
+        let fib_file = root.join("02_fib.kolv");
+        std::fs::write(
+            &fib_file,
+            "fn fib(n: Int) -> Int:\n    if n < 2:\n        return n\n    return fib(n - 1) + fib(n - 2)\n\nfn main() -> Int:\n    return fib(20)\n",
+        )
+        .expect("write fib");
+        let run_ok = runner::run_file(&fib_file, None);
+        assert_eq!(run_ok.exit_code, 0, "{}", run_ok.stderr);
+        assert_eq!(run_ok.stdout.trim(), "6765");
+
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repl_session_defines_evaluates_and_explains() {
+        let mut session = super::repl::ReplSession::default();
+        assert_eq!(
+            session
+                .eval_input("fn double(x: Int) -> Int:\n    return x * 2")
+                .expect("def"),
+            Some("defined\n".to_owned())
+        );
+        assert_eq!(
+            session.eval_input("double(21)").expect("eval"),
+            Some("42\n".to_owned())
+        );
+        let explained = session
+            .eval_input(":explain double")
+            .expect("explain")
+            .expect("some");
+        assert!(explained.contains("double"), "{explained}");
+        assert_eq!(session.eval_input(":q").expect("quit"), None);
     }
 
     #[test]
     fn clap_parser_accepts_all_subcommands() {
         let m = super::cli()
-            .try_get_matches_from(["kolv", "build", "--emit=mir", "--explain-cache", "src"])
+            .try_get_matches_from(["kolv", "build", "--emit=obj", "-o", "out.o", "src"])
             .expect("parse build");
         assert_eq!(m.subcommand_name(), Some("build"));
+        let r = super::cli()
+            .try_get_matches_from(["kolv", "run", "main.kolv"])
+            .expect("parse run");
+        assert_eq!(r.subcommand_name(), Some("run"));
+        let repl = super::cli()
+            .try_get_matches_from(["kolv", "repl"])
+            .expect("parse repl");
+        assert_eq!(repl.subcommand_name(), Some("repl"));
         let _ = PathBuf::from(".");
     }
 }

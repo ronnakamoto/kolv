@@ -276,6 +276,13 @@ fn classify_ownership_states(
             if value_states[res.0 as usize] == OwnershipState::Unboxed {
                 continue;
             }
+            if matches!(
+                inst.kind,
+                InstKind::DestSlot { .. } | InstKind::DestFieldAddr { .. }
+            ) {
+                value_states[res.0 as usize] = OwnershipState::Unboxed;
+                continue;
+            }
             if local_kind_of(&inst.ty, structs) == LocalKind::CapsuleHandle {
                 value_states[res.0 as usize] = OwnershipState::Borrowed;
                 continue;

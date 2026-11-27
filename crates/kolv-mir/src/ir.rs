@@ -195,6 +195,11 @@ pub enum InstKind {
     DestSlot {
         ty: Ty,
     },
+    DestFieldAddr {
+        base: ValueId,
+        field_offset: u32,
+    },
+    DestLoad(ValueId),
     DestWrite {
         dest: ValueId,
         field_offset: u32,
@@ -694,6 +699,10 @@ fn format_inst_kind(kind: &InstKind) -> String {
             format!("alloc.enum {enum_name}::{variant}({})", fs.join(", "))
         }
         InstKind::DestSlot { ty } => format!("dps.slot {ty}"),
+        InstKind::DestFieldAddr { base, field_offset } => {
+            format!("dps.field_addr {base}[+{field_offset}]")
+        }
+        InstKind::DestLoad(v) => format!("dps.load {v}"),
         InstKind::DestWrite {
             dest,
             field_offset,
