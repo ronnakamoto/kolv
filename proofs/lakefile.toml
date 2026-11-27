@@ -1,0 +1,10 @@
+name = "KolvCore"
+version = "1.0.0"
+defaultTargets = ["KolvCore"]
+
+[[lean_lib]]
+name = "KolvCore"
+
+[[lean_exe]]
+name = "check_axioms"
+root = "KolvCore.CheckAxioms"
