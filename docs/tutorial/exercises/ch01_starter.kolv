@@ -1,0 +1,13 @@
+# Chapter 1 Starter: Fix the missing type, mutability, and numeric conversion
+
+fn normalize_points(raw: Int, bonus: Int) -> Int:
+    let score = raw
+    return score
+
+fn scale_bonus(bonus: Int, weight: F64) -> F64:
+    return 0.0
+
+@test
+fn test_ch01_boundaries():
+    assert_eq_int(normalize_points(10, 5), 15)
+    assert_eq_int(scale_bonus(4, 2.5).to_int(), 10)

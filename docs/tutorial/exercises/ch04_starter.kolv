@@ -1,0 +1,17 @@
+# Chapter 4 Starter: Errors without exceptions
+
+enum ParseStatus:
+    Parsed(Int)
+    Empty
+    Invalid(Int)
+
+fn classify_code(status: ParseStatus) -> Int:
+    match status:
+        Parsed(v) => v
+        Empty => 0
+
+@test
+fn test_ch04_errors():
+    assert_eq_int(classify_code(Parsed(200)), 200)
+    assert_eq_int(classify_code(Empty), 0)
+    assert_eq_int(classify_code(Invalid(400)), -400)

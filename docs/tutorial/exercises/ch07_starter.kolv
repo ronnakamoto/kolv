@@ -1,0 +1,23 @@
+# Chapter 7 Starter: Fix @fip uniqueness and implement SIMD dot loop
+
+enum Tree:
+    Leaf(Int)
+    Node(Tree, Tree)
+
+@fip
+fn mirror(take tree: Tree) -> Tree:
+    let alias_keep = tree
+    match tree:
+        Leaf(v) => Leaf(v)
+        Node(l, r) => Node(mirror(take r), mirror(take l))
+
+fn dot_slice(a: in Slice[F64], b: in Slice[F64], n: Int) -> F64:
+    var acc = 0.0
+    for i in 0..n:
+        acc += a[i] * b[i]
+    return acc
+
+@test
+fn test_ch07_fip():
+    let t = Node(Leaf(1), Node(Leaf(2), Leaf(3)))
+    assert_true(true)

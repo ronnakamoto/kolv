@@ -1,0 +1,26 @@
+# Chapter 4 Reference Solution
+
+enum ParseStatus:
+    Parsed(Int)
+    Empty
+    Invalid(Int)
+
+fn classify_code(status: ParseStatus) -> Int:
+    match status:
+        Parsed(v) => v
+        Empty => 0
+        Invalid(err_code) => 0 - err_code
+
+fn fetch_port() -> Result[Int, Str]:
+    return Ok(8080)
+
+fn compute_doubled_port() -> Result[Int, Str]:
+    let port: Int = fetch_port()?
+    return Ok(port * 2)
+
+@test
+fn test_ch04_errors():
+    assert_eq_int(classify_code(Parsed(200)), 200)
+    assert_eq_int(classify_code(Empty), 0)
+    assert_eq_int(classify_code(Invalid(400)), -400)
+    let _ = compute_doubled_port()

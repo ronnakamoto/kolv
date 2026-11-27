@@ -1,0 +1,22 @@
+# Chapter 6 Reference Solution: Synchronized Shared[Capsule[Map[Str, Int]]] + unboxed return
+
+fn parallel_sum(xs: in Slice[F64], ys: in Slice[F64]) -> F64:
+    let mid = xs.len() / 2
+    return parallel.scope(|s|
+        let left = s.fork(|| dot_chunk(xs[..mid], ys[..mid]))
+        let right = s.fork(|| dot_chunk(xs[mid..], ys[mid..]))
+        left.join() + right.join()
+    )
+
+fn dot_chunk(a: in Slice[F64], b: in Slice[F64]) -> F64:
+    var sum = 0.0
+    for i in 0..a.len():
+        sum += a[i] * b[i]
+    return sum
+
+fn record_metric(cap: in Shared[Capsule[Map[Str, Int]]], key: in Str) -> Int:
+    return cap.lock(|m: inout Map[Str, Int]|
+        let next = m.entry(key, default: 0) + 1
+        m[key] = next
+        return next
+    )

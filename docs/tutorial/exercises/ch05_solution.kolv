@@ -1,0 +1,14 @@
+# Chapter 5 Reference Solution: Acyclic Arena[GraphNode] + Id[GraphNode]
+
+struct GraphNode:
+    label: Str
+    edges: Vec[Id[GraphNode]]
+
+fn link_nodes(g: inout Arena[GraphNode]):
+    let a = g.insert(GraphNode(label: "start", edges: Vec.new()))
+    let b = g.insert(GraphNode(label: "end", edges: Vec.new()))
+    g[a].edges.push(b)
+    g[b].edges.push(a)
+
+fn total_degree(g: in Arena[GraphNode]) -> Int:
+    return g.view(|v| v.fold(0, |acc, n| acc + n.edges.len()))

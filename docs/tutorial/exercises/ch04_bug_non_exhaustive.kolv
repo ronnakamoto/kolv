@@ -1,0 +1,9 @@
+enum HttpKind:
+    OkStatus
+    NotFound
+    TimedOut
+
+fn status_code(kind: HttpKind) -> Int:
+    match kind:
+        OkStatus => 200
+        NotFound => 404

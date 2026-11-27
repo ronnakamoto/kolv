@@ -1,0 +1,6 @@
+fn fetch_status() -> Result[Int, Str]:
+    return Ok(200)
+
+fn handle_batch() -> Result[Int, Str]:
+    let code: Int = fetch_status()
+    return Ok(code)

@@ -1,0 +1,8 @@
+fn consume_vec(xs: Vec[Int]) -> Int:
+    return xs.len()
+
+fn bad_reuse() -> Int:
+    let v = [1, 2, 3]
+    let a = consume_vec(take v)
+    let b = consume_vec(v)
+    return a + b

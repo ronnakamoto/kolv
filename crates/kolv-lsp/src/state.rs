@@ -239,7 +239,7 @@ impl WorkspaceState {
     }
 }
 
-fn append_capsule_detach_hints(
+pub fn append_capsule_detach_hints(
     lowered: &LowerResult,
     safety: &CapCheckResult,
     out: &mut Vec<Diagnostic>,
@@ -272,6 +272,15 @@ fn append_capsule_detach_hints(
                         replacement: "take ".to_owned(),
                     }],
                     applicability: Applicability::MaybeIncorrect,
+                });
+            } else {
+                diag = diag.with_fixit(FixIt {
+                    title: "extract uniquely with `.remove(...)` or return an unboxed scalar to avoid COW detach".to_owned(),
+                    edits: vec![TextEdit {
+                        span: kolv_span::Span::empty(expr.span.file, expr.span.start.0),
+                        replacement: "take ".to_owned(),
+                    }],
+                    applicability: Applicability::HasPlaceholders,
                 });
             }
             out.push(diag);

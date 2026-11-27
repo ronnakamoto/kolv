@@ -1,0 +1,8 @@
+# Chapter 5 Starter: Convert the cyclic node type to Arena[GraphNode] + Id[GraphNode]
+
+struct GraphNode:
+    label: Str
+    edges: Vec[GraphNode]
+
+fn graph_size(g: in Arena[GraphNode]) -> Int:
+    return g.view(|v| v.fold(0, |acc, n| acc + n.edges.len()))

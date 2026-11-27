@@ -1,0 +1,4 @@
+fn bump_total() -> Int:
+    let total = 1
+    total = total + 1
+    return total

@@ -1,0 +1,11 @@
+# Chapter 2 Starter: Value semantics vs. Python aliasing
+
+fn snapshot_sum() -> Int:
+    var baseline = [10, 20, 30]
+    var staged = baseline
+    # Mutate `staged[0]` to 99 so `staged` diverges from `baseline`
+    return baseline[0] + staged[0]
+
+@test
+fn test_ch02_value_semantics():
+    assert_eq_int(snapshot_sum(), 109)

@@ -1,0 +1,2 @@
+fn leak(x: in Int) -> in Int:
+    return x

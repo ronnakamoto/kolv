@@ -1,6 +1,6 @@
 //! Lossless CST -> HIR lowering and lexical name resolution.
 
-use kolv_diag::{ConceptTag, Diagnostic, codes};
+use kolv_diag::{Applicability, ConceptTag, Diagnostic, FixIt, TextEdit, codes};
 use kolv_span::Span;
 use kolv_syntax::{PassMode, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use rustc_hash::FxHashMap;
@@ -419,7 +419,16 @@ impl LowerCtx {
                         )
                         .with_primary_label(p.span, "missing `: Type` annotation at function boundary")
                         .with_note("function signatures are enforced at module boundaries for O(module) typechecking")
-                        .with_concept(ConceptTag::TypeBoundary),
+                        .with_help("annotate function parameters explicitly with `name: Type`")
+                        .with_concept(ConceptTag::TypeBoundary)
+                        .with_fixit(FixIt {
+                            title: format!("add explicit type annotation to `{}`", p.name),
+                            edits: vec![TextEdit {
+                                span: Span::empty(p.span.file, p.span.end.0),
+                                replacement: ": Int".to_owned(),
+                            }],
+                            applicability: Applicability::HasPlaceholders,
+                        }),
                     );
                 }
             }

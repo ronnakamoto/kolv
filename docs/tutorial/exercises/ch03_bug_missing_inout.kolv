@@ -1,0 +1,5 @@
+fn bump(x: inout Int):
+    return
+
+fn caller(y: in Int):
+    bump(y)

@@ -1,0 +1,10 @@
+enum Tree:
+    Leaf(Int)
+    Node(Tree, Tree)
+
+@fip
+fn bad_mirror(take tree: Tree) -> Tree:
+    let saved = tree
+    match tree:
+        Leaf(v) => Leaf(v)
+        Node(l, r) => Node(l, r)

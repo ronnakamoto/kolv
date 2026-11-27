@@ -1,0 +1,448 @@
+{
+  "version": 1,
+  "title": "Kolv Onboarding Curriculum & Ownership Inventory",
+  "chapters": [
+    {
+      "id": "01",
+      "title": "Syntax, let/var, and Enforced Boundaries",
+      "guide_path": "docs/tutorial/01_syntax_and_boundaries.md",
+      "exercise": {
+        "id": "ch01",
+        "title": "Enforced Boundary Signatures & Mutable Bindings",
+        "prompt": "Fix mutable local updates with `var` and convert `Int` explicitly via `.to_f64()`.",
+        "starter_path": "docs/tutorial/exercises/ch01_starter.kolv",
+        "solution_path": "docs/tutorial/exercises/ch01_solution.kolv",
+        "runnable_tests": true,
+        "expected_bugs": [
+          {
+            "file": "docs/tutorial/exercises/ch01_bug_missing_type.kolv",
+            "expected_code": "E0201",
+            "expected_concept": "type_boundary",
+            "expect_fixit": true,
+            "expect_fixit_clears_errors": true
+          },
+          {
+            "file": "docs/tutorial/exercises/ch01_bug_let_mut.kolv",
+            "expected_code": "E0210",
+            "expected_concept": "value_semantics_alias",
+            "expect_fixit": true,
+            "expect_fixit_clears_errors": true
+          },
+          {
+            "file": "docs/tutorial/exercises/ch01_bug_coerce.kolv",
+            "expected_code": "E0203",
+            "expected_concept": "type_boundary",
+            "expect_fixit": true,
+            "expect_fixit_clears_errors": true
+          }
+        ]
+      },
+      "quiz": [
+        {
+          "id": "q01_boundary",
+          "concept_tag": "type_boundary",
+          "prompt": "Why does `fn double(x) -> Int:` fail with E0201 even though Kolv infers local variables?",
+          "options": [
+            "Function signatures are enforced boundaries for modular O(module) typechecking",
+            "Kolv has no type inference anywhere",
+            "Integers always require generics",
+            "`-> Int` cannot be combined with arguments"
+          ],
+          "correct_index": 0,
+          "explanation": "Local bindings infer types bidirectionally, while function boundaries require explicit parameter and return annotations."
+        },
+        {
+          "id": "q01_indent_mut",
+          "concept_tag": "syntax_indentation",
+          "prompt": "Which combination keeps indentation and local accumulation valid in Kolv?",
+          "options": [
+            "Mix spaces and tabs inside `let score = 0; score += 1`",
+            "Use spaces only and declare the accumulator with `var score = 0`",
+            "Declare with `let` because local integers ignore immutability",
+            "Implicitly add `Int` to `F64` without `.to_f64()`"
+          ],
+          "correct_index": 1,
+          "explanation": "Kolv enforces space-only indentation (`E0101` on mixed tabs) and requires `var` (`E0210`) plus explicit conversions (`E0203`)."
+        }
+      ]
+    },
+    {
+      "id": "02",
+      "title": "Value Semantics vs. Python Aliasing",
+      "guide_path": "docs/tutorial/02_value_semantics_vs_aliasing.md",
+      "exercise": {
+        "id": "ch02",
+        "title": "Independent Value Snapshots Under COW",
+        "prompt": "Mutate `staged` cleanly without altering `baseline` under Mutable Value Semantics.",
+        "starter_path": "docs/tutorial/exercises/ch02_starter.kolv",
+        "solution_path": "docs/tutorial/exercises/ch02_solution.kolv",
+        "runnable_tests": true,
+        "expected_bugs": [
+          {
+            "file": "docs/tutorial/exercises/ch02_bug_py_alias.kolv",
+            "expected_code": "N0301",
+            "expected_concept": "value_semantics_alias",
+            "expect_fixit": true,
+            "expect_fixit_clears_errors": false
+          }
+        ]
+      },
+      "quiz": [
+        {
+          "id": "q02_alias_predict",
+          "concept_tag": "value_semantics_alias",
+          "prompt": "After `var a = [1, 2]; var b = a; b.push(3)`, what does `a.len()` evaluate to in Kolv?",
+          "options": [
+            "3, because `a` and `b` alias the same Python-style list",
+            "2, because `b` is an independent value and `b.push(3)` detaches via COW",
+            "Compile error because lists cannot be assigned twice",
+            "0, because assigning to `b` empties `a`"
+          ],
+          "correct_index": 1,
+          "explanation": "Unlike Python references, Kolv bindings follow Mutable Value Semantics; mutating `b` detaches its COW buffer while `a` retains `[1, 2]`."
+        },
+        {
+          "id": "q02_hint_meaning",
+          "concept_tag": "value_semantics_alias",
+          "prompt": "What does diagnostic `N0301` warn about when copying `var b = a` and mutating `b`?",
+          "options": [
+            "Memory leaked due to cyclic references",
+            "Mutating `b` does not modify `a`, catching unintended Python aliasing assumptions",
+            "`b` must be marked `@fip`",
+            "`a` was implicitly moved with `take`"
+          ],
+          "correct_index": 1,
+          "explanation": "`N0301` flags likely Python-aliasing expectations where a copy is mutated before reading the untouched original."
+        }
+      ]
+    },
+    {
+      "id": "03",
+      "title": "in / inout / take & Method Bundles",
+      "guide_path": "docs/tutorial/03_borrows_and_method_bundles.md",
+      "exercise": {
+        "id": "ch03",
+        "title": "Zero-Copy Borrows & Linear Moves",
+        "prompt": "Change parameter modes cleanly so in-place element mutation succeeds with zero COW clones.",
+        "starter_path": "docs/tutorial/exercises/ch03_starter.kolv",
+        "solution_path": "docs/tutorial/exercises/ch03_solution.kolv",
+        "runnable_tests": true,
+        "expected_bugs": [
+          {
+            "file": "docs/tutorial/exercises/ch03_bug_missing_inout.kolv",
+            "expected_code": "E0302",
+            "expected_concept": "borrow_mode",
+            "expect_fixit": true,
+            "expect_fixit_clears_errors": true
+          },
+          {
+            "file": "docs/tutorial/exercises/ch03_bug_escaping_borrow.kolv",
+            "expected_code": "E0303",
+            "expected_concept": "borrow_mode",
+            "expect_fixit": true,
+            "expect_fixit_clears_errors": true
+          },
+          {
+            "file": "docs/tutorial/exercises/ch03_bug_use_after_take.kolv",
+            "expected_code": "E0304",
+            "expected_concept": "borrow_mode",
+            "expect_fixit": true,
+            "expect_fixit_clears_errors": true
+          }
+        ]
+      },
+      "quiz": [
+        {
+          "id": "q03_inout",
+          "concept_tag": "borrow_mode",
+          "prompt": "Why does returning an `in T` parameter from a function trigger `E0303`?",
+          "options": [
+            "`in` borrows are strictly second-class and scoped to the call frame",
+            "`in` parameters are allocated inside arenas",
+            "`in` can only borrow integers",
+            "Functions cannot return structs"
+          ],
+          "correct_index": 0,
+          "explanation": "Second-class call-scoped borrows (`in` / `inout`) cannot outlive the call without explicit lifetime annotations."
+        },
+        {
+          "id": "q03_take",
+          "concept_tag": "borrow_mode",
+          "prompt": "What happens if a variable `v` is read after passing `take v` to another function?",
+          "options": [
+            "A shallow clone happens automatically",
+            "The compiler emits `E0304` (`use of moved value after take`)",
+            "`v` silently becomes `None`",
+            "Perceus defers cleanup until GC runs"
+          ],
+          "correct_index": 1,
+          "explanation": "`take v` transfers ownership statically out of `v`, making subsequent reads of `v` a compile-time `E0304` error."
+        }
+      ]
+    },
+    {
+      "id": "04",
+      "title": "Errors Without Exceptions",
+      "guide_path": "docs/tutorial/04_errors_and_scoped_cleanup.md",
+      "exercise": {
+        "id": "ch04",
+        "title": "Exhaustive Match, Result Propagation & Scoped Cleanup",
+        "prompt": "Complete exhaustive `match` arms and propagate `Result` via `?`.",
+        "starter_path": "docs/tutorial/exercises/ch04_starter.kolv",
+        "solution_path": "docs/tutorial/exercises/ch04_solution.kolv",
+        "runnable_tests": true,
+        "expected_bugs": [
+          {
+            "file": "docs/tutorial/exercises/ch04_bug_missing_try.kolv",
+            "expected_code": "E0220",
+            "expected_concept": "resource_cleanup",
+            "expect_fixit": true,
+            "expect_fixit_clears_errors": true
+          },
+          {
+            "file": "docs/tutorial/exercises/ch04_bug_non_exhaustive.kolv",
+            "expected_code": "E0212",
+            "expected_concept": "type_boundary",
+            "expect_fixit": true,
+            "expect_fixit_clears_errors": false
+          }
+        ]
+      },
+      "quiz": [
+        {
+          "id": "q04_cleanup",
+          "concept_tag": "resource_cleanup",
+          "prompt": "Why does `kolv` encourage `with`/`defer` for OS handles when Perceus already frees memory on last use?",
+          "options": [
+            "`with`/`defer` order side-effecting resource actions (flush/close/unlock) even on `?` early returns",
+            "Perceus ignores file structs permanently",
+            "`defer` turns values into `Shared` globals",
+            "`?` disables reference counting"
+          ],
+          "correct_index": 0,
+          "explanation": "Perceus handles eager memory reclamation at last use, whereas `with`/`defer` guarantee deterministic scoped I/O finalization on every return path."
+        },
+        {
+          "id": "q04_try_op",
+          "concept_tag": "resource_cleanup",
+          "prompt": "Forgetting `?` on a call returning `Result[Int, Str]` assigned to `let x: Int` triggers which diagnostic?",
+          "options": [
+            "`E0501` FIP allocation",
+            "`E0220` invalid/missing `?` propagation",
+            "`E0601` concurrent alias",
+            "`N0301` alias hint"
+          ],
+          "correct_index": 1,
+          "explanation": "Unhandled `Result`/`Option` mismatches offer `E0220` with a quick-fix inserting `?`."
+        }
+      ]
+    },
+    {
+      "id": "05",
+      "title": "Graphs Without Cycles",
+      "guide_path": "docs/tutorial/05_graphs_without_cycles.md",
+      "exercise": {
+        "id": "ch05",
+        "title": "Arena[Node] & Id[Node] Acyclic Graph Conversion",
+        "prompt": "Replace direct self-referential struct edges with `Arena[GraphNode]` and `Id[GraphNode]`.",
+        "starter_path": "docs/tutorial/exercises/ch05_starter.kolv",
+        "solution_path": "docs/tutorial/exercises/ch05_solution.kolv",
+        "runnable_tests": false,
+        "expected_bugs": [
+          {
+            "file": "docs/tutorial/exercises/ch05_bug_cyclic_struct.kolv",
+            "expected_code": "E0205",
+            "expected_concept": "arena_handle",
+            "expect_fixit": true,
+            "expect_fixit_clears_errors": true
+          }
+        ]
+      },
+      "quiz": [
+        {
+          "id": "q05_cycle",
+          "concept_tag": "arena_handle",
+          "prompt": "How do you represent cyclic directed graphs in Kolv without a tracing GC?",
+          "options": [
+            "Mutual recursive `struct` fields containing each other directly",
+            "Store nodes in `Arena[T]` and edges as typed handles `Id[T]`",
+            "Global raw pointers via `unsafe` blocks",
+            "Disable Perceus reference counting with `@fip`"
+          ],
+          "correct_index": 1,
+          "explanation": "Direct self-referential value structs trigger `E0205`; cyclic graphs store nodes in `Arena[T]` keyed by `Id[T]`."
+        },
+        {
+          "id": "q05_view",
+          "concept_tag": "arena_handle",
+          "prompt": "What optimization does `arena.view(|v| ...)` unlock for read-heavy traversals?",
+          "options": [
+            "Hoists base pointer and generation checks out of the traversal loop",
+            "Deep-clones every node onto the stack",
+            "Spawns OS threads per node",
+            "Converts all `Id[T]` into `Str`"
+          ],
+          "correct_index": 0,
+          "explanation": "`arena.view` proves a scoped read region so bounds/generation checks hoist outside the inner traversal."
+        }
+      ]
+    },
+    {
+      "id": "06",
+      "title": "Fearless Concurrency",
+      "guide_path": "docs/tutorial/06_fearless_concurrency.md",
+      "exercise": {
+        "id": "ch06",
+        "title": "parallel.scope, Shared[Capsule[T]], and Avoiding COW Detach",
+        "prompt": "Eliminate unsynchronized mutable capture inside `parallel.scope` using `in` slices or `Shared[Capsule[T]]`.",
+        "starter_path": "docs/tutorial/exercises/ch06_starter.kolv",
+        "solution_path": "docs/tutorial/exercises/ch06_solution.kolv",
+        "runnable_tests": false,
+        "expected_bugs": [
+          {
+            "file": "docs/tutorial/exercises/ch06_bug_concurrent_mut.kolv",
+            "expected_code": "E0601",
+            "expected_concept": "capsule_detach",
+            "expect_fixit": true,
+            "expect_fixit_clears_errors": false
+          },
+          {
+            "file": "docs/tutorial/exercises/ch06_bug_capsule_detach.kolv",
+            "expected_code": "N0601",
+            "expected_concept": "capsule_detach",
+            "expect_fixit": true,
+            "expect_fixit_clears_errors": false
+          }
+        ]
+      },
+      "quiz": [
+        {
+          "id": "q06_race",
+          "concept_tag": "capsule_detach",
+          "prompt": "Why does capturing a plain `var` counter mutably inside `parallel.scope` fail with `E0601`?",
+          "options": [
+            "Unsynchronized mutable sharing across concurrent tasks allows a data race",
+            "`var` cannot hold integers inside functions",
+            "`parallel.scope` forbids closures",
+            "Kolv has a global interpreter lock"
+          ],
+          "correct_index": 0,
+          "explanation": "Forked tasks can share immutable `in` data, move unique values with `take`, or synchronize mutations inside `Shared[Capsule[T]]`."
+        },
+        {
+          "id": "q06_detach",
+          "concept_tag": "capsule_detach",
+          "prompt": "Why does returning a heap COW container directly out of `.lock(...)` emit `N0601`?",
+          "options": [
+            "Escaping the lock forces a `DetachOnReturn` shallow clone unless extracted uniquely or returning a scalar",
+            "Capsules cannot read strings",
+            "Locks leak file descriptors",
+            "Map lookups require `@fip`"
+          ],
+          "correct_index": 0,
+          "explanation": "Preserving capsule encapsulation forces COW detach on escaping heap containers (`N0601`), avoidable via unboxed returns or unique removal."
+        }
+      ]
+    },
+    {
+      "id": "07",
+      "title": "Predictable Fast Paths",
+      "guide_path": "docs/tutorial/07_predictable_fast_paths.md",
+      "exercise": {
+        "id": "ch07",
+        "title": "@fip Uniqueness Reuse & SIMD Slice Loops",
+        "prompt": "Remove the retaining alias breaking `@fip` in-place reuse so `mirror` verifies with zero net heap allocations.",
+        "starter_path": "docs/tutorial/exercises/ch07_starter.kolv",
+        "solution_path": "docs/tutorial/exercises/ch07_solution.kolv",
+        "runnable_tests": true,
+        "expected_bugs": [
+          {
+            "file": "docs/tutorial/exercises/ch07_bug_fip_alias.kolv",
+            "expected_code": "E0501",
+            "expected_concept": "fip_allocation",
+            "expect_fixit": true,
+            "expect_fixit_clears_errors": true
+          }
+        ]
+      },
+      "quiz": [
+        {
+          "id": "q07_fip",
+          "concept_tag": "fip_allocation",
+          "prompt": "In `@fip fn mirror(take tree: Tree)`, why does adding `let saved = tree` trigger `E0501`?",
+          "options": [
+            "Retaining an alias drops unique ownership so Perceus cannot reuse the `Node` cell in place",
+            "`let` bindings are forbidden inside recursive functions",
+            "`@fip` only supports floats",
+            "Enums cannot have two fields"
+          ],
+          "correct_index": 0,
+          "explanation": "In-place constructor reuse requires a unique linear reuse credit; retaining `saved` drops uniqueness (`E0501`)."
+        },
+        {
+          "id": "q07_explain",
+          "concept_tag": "fip_allocation",
+          "prompt": "Which command prints exact RC traffic, DPS destinations, COW detach sites, and `@fip` reuse decisions?",
+          "options": [
+            "`kolv explain <file> --fn <name>`",
+            "`kolv fmt --check`",
+            "`kolv clean`",
+            "`kolv pkg tree`"
+          ],
+          "correct_index": 0,
+          "explanation": "`kolv explain` dumps compiler provenance covering RC ops, DPS/TRMC rewrites, `@fip` verification, and detach points."
+        }
+      ]
+    },
+    {
+      "id": "08",
+      "title": "Capstone ETL / CLI Tool",
+      "guide_path": "docs/tutorial/08_capstone_etl_cli.md",
+      "exercise": {
+        "id": "ch08",
+        "title": "Zero-Alloc HTTP Status & JSON Digit Inspector",
+        "prompt": "Parse HTTP/1.1 status codes and count ASCII JSON digits over `in Slice[U8]` with zero heap allocation.",
+        "starter_path": "docs/tutorial/exercises/ch08_starter.kolv",
+        "solution_path": "docs/tutorial/exercises/ch08_solution.kolv",
+        "runnable_tests": true,
+        "expected_bugs": [
+          {
+            "file": "docs/tutorial/exercises/ch08_bug_capstone_try.kolv",
+            "expected_code": "E0220",
+            "expected_concept": "resource_cleanup",
+            "expect_fixit": true,
+            "expect_fixit_clears_errors": true
+          }
+        ]
+      },
+      "quiz": [
+        {
+          "id": "q08_slice",
+          "concept_tag": "borrow_mode",
+          "prompt": "Why does passing `\"HTTP/1.1 200 OK\".as_bytes()` as `in Slice[U8]` keep `alloc_count() == 0`?",
+          "options": [
+            "`.as_bytes()` creates a zero-copy borrowed byte slice without copying string storage",
+            "Strings live in a tracing GC nursery",
+            "`as_bytes()` disables `kolv_alloc_count()`",
+            "Slices are compile-time constants only"
+          ],
+          "correct_index": 0,
+          "explanation": "`Str.as_bytes()` exposes an immutable view over the underlying byte buffer with zero heap copies."
+        },
+        {
+          "id": "q08_capstone_flow",
+          "concept_tag": "resource_cleanup",
+          "prompt": "How do you safely handle a fallback default on recoverable parse failures without exceptions?",
+          "options": [
+            "Match explicitly on `Result`/`Option` or propagate upstream with `?`",
+            "Wrap every statement in bare `try/except:`",
+            "Ignore errors with implicit null coercion",
+            "Spawn a detached thread"
+          ],
+          "correct_index": 0,
+          "explanation": "Explicit `Result`/`Option` `match` or `?` propagation keeps every failure path visible and typechecked."
+        }
+      ]
+    }
+  ]
+}

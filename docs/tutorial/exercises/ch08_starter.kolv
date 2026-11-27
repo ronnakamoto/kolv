@@ -1,0 +1,12 @@
+# Chapter 8 Capstone Starter: Zero-alloc HTTP/JSON ETL parser
+
+fn extract_http_status(raw: in Slice[U8]) -> Int:
+    return -1
+
+fn count_ascii_digits(bytes: in Slice[U8]) -> Int:
+    return 0
+
+@test
+fn test_ch08_capstone():
+    assert_eq_int(extract_http_status("HTTP/1.1 200 OK\r\n\r\n".as_bytes()), 200)
+    assert_eq_int(count_ascii_digits("{\"ok\":200,\"n\":4}".as_bytes()), 4)

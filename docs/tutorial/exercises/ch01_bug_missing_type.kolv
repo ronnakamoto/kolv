@@ -1,0 +1,2 @@
+fn scale_value(x, factor: Int) -> Int:
+    return x * factor

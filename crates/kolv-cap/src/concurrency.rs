@@ -1,6 +1,6 @@
 //! Structured concurrency data-race verification and `Capsule[T]` COW-detach classification.
 
-use kolv_diag::{ConceptTag, Diagnostic, codes};
+use kolv_diag::{Applicability, ConceptTag, Diagnostic, FixIt, TextEdit, codes};
 use kolv_hir::{ExprId, ExprKind, HirModule, LocalId, PatKind, StmtId, StmtKind, UnaryOp};
 use kolv_span::Span;
 use kolv_syntax::PassMode;
@@ -228,7 +228,19 @@ fn check_parallel_scope_forks(
                     )
                     .with_primary_label(span, "mutable capture across parallel tasks risks data race")
                     .with_note("share immutable data via `in` borrow, wrap mutable shared state in `Shared[Capsule[T]]`, or move unique data with `take`")
-                    .with_concept(ConceptTag::CapsuleDetach),
+                    .with_help("move ownership into one task with `take` or synchronize shared mutable state via `Shared[Capsule[T]]`")
+                    .with_concept(ConceptTag::CapsuleDetach)
+                    .with_fixit(FixIt {
+                        title: format!(
+                            "transfer unique ownership of `{}` with `take` or wrap in `Shared[Capsule[...]]`",
+                            info.name
+                        ),
+                        edits: vec![TextEdit {
+                            span: Span::empty(span.file, span.start.0),
+                            replacement: "take ".to_owned(),
+                        }],
+                        applicability: Applicability::HasPlaceholders,
+                    }),
                 );
             } else if info.param_mode == Some(PassMode::Inout) && !is_shared {
                 diagnostics.push(
@@ -243,7 +255,19 @@ fn check_parallel_scope_forks(
                         span,
                         "`inout` exclusive borrow cannot be shared across parallel tasks",
                     )
-                    .with_concept(ConceptTag::CapsuleDetach),
+                    .with_help("replace `inout` parameter with `in Shared[Capsule[T]]` to share mutable state safely across `parallel.scope` forks")
+                    .with_concept(ConceptTag::CapsuleDetach)
+                    .with_fixit(FixIt {
+                        title: format!(
+                            "replace `inout` on `{}` with `in Shared[Capsule[...]]`",
+                            info.name
+                        ),
+                        edits: vec![TextEdit {
+                            span: info.span,
+                            replacement: format!("{}: in Shared[Capsule[...]]", info.name),
+                        }],
+                        applicability: Applicability::HasPlaceholders,
+                    }),
                 );
             }
         }
@@ -279,7 +303,15 @@ fn classify_capsule_lock_returns(
                     module.expr(rid).span,
                     "would escape the capsule's synchronization lock",
                 )
-                .with_concept(ConceptTag::CapsuleDetach),
+                .with_concept(ConceptTag::CapsuleDetach)
+                .with_fixit(FixIt {
+                    title: "return a copied scalar/field or extract uniquely instead of returning the `inout` capsule handle".to_owned(),
+                    edits: vec![TextEdit {
+                        span: Span::empty(module.expr(rid).span.file, module.expr(rid).span.start.0),
+                        replacement: "take ".to_owned(),
+                    }],
+                    applicability: Applicability::HasPlaceholders,
+                }),
             );
             continue;
         }

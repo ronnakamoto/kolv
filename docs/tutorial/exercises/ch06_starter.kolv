@@ -1,0 +1,6 @@
+# Chapter 6 Starter: Eliminate unsynchronized mutable capture inside parallel.scope
+
+fn bad_count(cap: inout Map[Str, Int], key: in Str):
+    parallel.scope(|s|
+        let _ = s.fork(|| cap[key] = 1)
+    )

@@ -192,7 +192,18 @@ impl FnBorrowChecker<'_> {
                         )
                         .with_primary_label(expr.span, "value used after ownership was moved")
                         .with_secondary_label(moved_span, "ownership moved out here")
-                        .with_concept(ConceptTag::BorrowMode),
+                        .with_help(
+                            "borrow the value with `in` or copy by value instead of moving ownership with `take`",
+                        )
+                        .with_concept(ConceptTag::BorrowMode)
+                        .with_fixit(FixIt {
+                            title: format!("remove `take` move on `{name}` to pass by borrow/copy"),
+                            edits: vec![TextEdit {
+                                span: moved_span,
+                                replacement: name.clone(),
+                            }],
+                            applicability: Applicability::MaybeIncorrect,
+                        }),
                     );
                 }
             }

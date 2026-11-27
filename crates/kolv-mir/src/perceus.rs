@@ -219,6 +219,7 @@ fn insert_capsule_detaches(f: &mut MirFn) {
 fn insert_perceus_rc(f: &mut MirFn, structs: &FxHashMap<String, Vec<(String, Ty)>>) {
     let value_states = classify_ownership_states(f, structs);
     let (owned_consume_counts, escaped_vals) = collect_consumed_and_escaped(f, &value_states);
+    let slot_copies = collect_slot_alias_copies(f, structs);
 
     let value_types = f.value_types.clone();
     let is_fip = f.is_fip;
@@ -232,7 +233,83 @@ fn insert_perceus_rc(f: &mut MirFn, structs: &FxHashMap<String, Vec<(String, Ty)
             structs,
             &value_types,
         );
+        insert_slot_copy_incs(bb, &slot_copies);
     }
+}
+
+/// Finds heap values loaded from one local slot and stored into a different slot
+/// (`var b = a`). Each such binding copy shares the buffer, so its refcount must
+/// rise before the store; otherwise `cow.ensure_unique` sees a unique buffer and
+/// mutates the original binding in place, breaking Mutable Value Semantics.
+fn collect_slot_alias_copies(
+    f: &MirFn,
+    structs: &FxHashMap<String, Vec<(String, Ty)>>,
+) -> FxHashMap<ValueId, LocalKind> {
+    let mut loaded_from: FxHashMap<ValueId, crate::ir::LocalSlot> = FxHashMap::default();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            if let (Some(res), InstKind::LoadLocal(slot)) = (inst.result, &inst.kind) {
+                loaded_from.insert(res, *slot);
+            }
+        }
+    }
+    let mut copies = FxHashMap::default();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            let InstKind::StoreLocal(dst, v) = &inst.kind else {
+                continue;
+            };
+            let Some(src) = loaded_from.get(v) else {
+                continue;
+            };
+            if src == dst {
+                continue;
+            }
+            let ty = f
+                .value_types
+                .get(v.0 as usize)
+                .cloned()
+                .unwrap_or(Ty::Error);
+            let kind = local_kind_of(&ty, structs);
+            if matches!(
+                kind,
+                LocalKind::BoxedAcyclic | LocalKind::CowContainer | LocalKind::SharedAtomic
+            ) {
+                copies.insert(*v, kind);
+            }
+        }
+    }
+    copies
+}
+
+fn insert_slot_copy_incs(
+    bb: &mut crate::ir::MirBlock,
+    slot_copies: &FxHashMap<ValueId, LocalKind>,
+) {
+    if slot_copies.is_empty() {
+        return;
+    }
+    let mut out = Vec::with_capacity(bb.insts.len());
+    for inst in std::mem::take(&mut bb.insts) {
+        if let InstKind::StoreLocal(_, v) = &inst.kind
+            && let Some(&kind) = slot_copies.get(v)
+        {
+            let rc_kind = if kind == LocalKind::SharedAtomic {
+                InstKind::RcIncAtomic(*v)
+            } else {
+                InstKind::RcIncLocal(*v)
+            };
+            out.push(MirInst {
+                result: None,
+                ty: inst.ty.clone(),
+                kind: rc_kind,
+                span: inst.span,
+                origin: Provenance::new(PassTag::Lobster, "RcInc for value-semantics binding copy"),
+            });
+        }
+        out.push(inst);
+    }
+    bb.insts = out;
 }
 
 fn classify_ownership_states(

@@ -1,0 +1,6 @@
+fn read_token() -> Result[Int, Str]:
+    return Ok(1)
+
+fn parse_token() -> Result[Int, Str]:
+    let tok: Int = read_token()
+    return Ok(tok)

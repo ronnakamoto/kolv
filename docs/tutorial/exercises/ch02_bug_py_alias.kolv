@@ -1,0 +1,5 @@
+fn py_list_trap() -> Int:
+    var a = [1, 2]
+    var b = a
+    b.push(3)
+    return a.len()

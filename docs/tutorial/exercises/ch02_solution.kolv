@@ -1,0 +1,16 @@
+# Chapter 2 Reference Solution
+
+fn snapshot_sum() -> Int:
+    var baseline = [10, 20, 30]
+    var staged = baseline
+    staged[0] = 99
+    return baseline[0] + staged[0]
+
+@test
+fn test_ch02_value_semantics():
+    assert_eq_int(snapshot_sum(), 109)
+    var a = [1, 2]
+    var b = a
+    b[1] = 42
+    assert_eq_int(a[1], 2)
+    assert_eq_int(b[1], 42)

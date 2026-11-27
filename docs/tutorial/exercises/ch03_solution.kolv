@@ -1,0 +1,17 @@
+# Chapter 3 Reference Solution
+
+fn add_bias_in_place(vals: inout Vec[Int], delta: Int):
+    vals[0] += delta
+
+fn sum_slice(vals: in Vec[Int]) -> Int:
+    var acc = 0
+    for i in 0..vals.len():
+        acc += vals[i]
+    return acc
+
+@test
+fn test_ch03_borrows():
+    var xs = [5, 10, 15]
+    add_bias_in_place(inout xs, 2)
+    assert_eq_int(xs[0], 7)
+    assert_eq_int(sum_slice(xs), 32)

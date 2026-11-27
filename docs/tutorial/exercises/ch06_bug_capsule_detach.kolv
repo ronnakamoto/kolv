@@ -1,0 +1,4 @@
+fn pop_entry(c: in Shared[Capsule[Map[Str, Str]]], k: in Str) -> Str:
+    return c.lock(|m: inout Map[Str, Str]|
+        return m[k]
+    )

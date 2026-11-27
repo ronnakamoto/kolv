@@ -1,5 +1,6 @@
 //! Kolv compiler command-line entrypoint.
 
+mod learn;
 mod repl;
 mod runner;
 
@@ -72,6 +73,7 @@ fn cli() -> Command {
         .subcommand(runner::new_subcommand())
         .subcommand(runner::add_subcommand())
         .subcommand(runner::pkg_subcommand())
+        .subcommand(learn::learn_subcommand())
         .subcommand(Command::new("repl").about("Launch the interactive Kolv JIT REPL"))
         .subcommand(
             Command::new("lsp").about("Start the Kolv Language Server over stdio (JSON-RPC)"),
@@ -176,6 +178,7 @@ fn main() -> ExitCode {
         Some(("new", m)) => runner::run_new_matches(m),
         Some(("add", m)) => runner::run_add_matches(m),
         Some(("pkg", m)) => runner::run_pkg_matches(m),
+        Some(("learn", m)) => learn::run_learn_matches(m),
         Some(("explain", m)) => {
             let file = m
                 .get_one::<PathBuf>("file")
@@ -375,6 +378,14 @@ mod tests {
             .try_get_matches_from(["kolv", "lsp"])
             .expect("parse lsp");
         assert_eq!(lsp.subcommand_name(), Some("lsp"));
+        let learn_verify = super::cli()
+            .try_get_matches_from(["kolv", "learn", "verify-all", "--json"])
+            .expect("parse learn verify-all");
+        assert_eq!(learn_verify.subcommand_name(), Some("learn"));
+        let learn_report = super::cli()
+            .try_get_matches_from(["kolv", "learn", "report", "logs/"])
+            .expect("parse learn report");
+        assert_eq!(learn_report.subcommand_name(), Some("learn"));
         let _ = PathBuf::from(".");
     }
 

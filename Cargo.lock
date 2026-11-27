@@ -753,6 +753,7 @@ dependencies = [
  "kolv-span",
  "kolv-syntax",
  "kolv-types",
+ "serde",
  "serde_json",
  "tokio",
 ]

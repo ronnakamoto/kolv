@@ -19,7 +19,8 @@ A statically typed, AOT-compiled programming language built on Mutable Value Sem
 - `crates/kolv-explain` — Machine- and human-readable ownership, RC, `@fip`, DPS, TRMC, and `Capsule` detach diagnostics (`kolv explain`).
 - `crates/kolv-lsp` — Incremental LSP server (`kolv lsp`) backed by `kolv-db` with quick-fixes, explain hovers, and inlay hints.
 - `crates/kolv-pkg` — Package manifest (`kolv.toml`), deterministic SHA-256 `kolv.lock`, offline vendoring, layered DAG workspace builder, and parallel `@test` runner.
-- `crates/kolv-cli` — Unified compiler CLI (`kolv new`, `add`, `pkg`, `test`, `run`, `repl`, `build`, `check`, `fmt`, `explain`, `lsp`, `clean`).
+- `crates/kolv-cli` — Unified compiler CLI (`kolv new`, `add`, `pkg`, `test`, `learn`, `run`, `repl`, `build`, `check`, `fmt`, `explain`, `lsp`, `clean`).
+- `docs/tutorial/` — Eight-chapter Python-to-Kolv curriculum with runnable starter/solution exercises, intentional-mistake fixtures, and an Ownership & Value-Semantics Inventory quiz manifest (`curriculum.json`), driven by `kolv learn`.
 - `editors/vscode/` — Thin VS Code extension with TextMate grammar and LSP integration.
 - `examples/http_json_cli/` — Standalone Kolv CLI example covering argument handling, HTTP status parsing, and RFC 8259 JSON root validation.
 - `benchmarks/shootout/` — Rules-aligned Computer Language Benchmarks Game corpus (`nbody`, `fannkuch_redux`, `binary_trees`, `spectral_norm`, `k_nucleotide`, `mandelbrot`).
@@ -27,6 +28,7 @@ A statically typed, AOT-compiled programming language built on Mutable Value Sem
 - `benchmarks/compile_scale/` — Synthetic multi-module workspace generator and 100k LOC incremental compile benchmark harness.
 - `benchmarks/run_m2.py` — Reproducible M2 benchmark and gate verifier (`kolv` ThinLTO vs C `-O3` vs Rust `-O3`).
 - `tests/lsp_e2e/` — JSON-RPC stdio end-to-end LSP tests and incremental latency benchmark.
+- `tests/pedagogy/` — Onboarding study protocol, sample cohort telemetry, and end-to-end `kolv learn` verification suite.
 - `tests/m1_stress/` — Native execution, COW, Arena, `@fip` TRMC/reuse, parallel `Capsule`, and zero-copy C FFI stress suite.
 - `tests/ui/codegen/` — LLVM `noalias`/SIMD auto-vectorization, TPDE-legal IR subset, and WASM Component fixtures.
 - `runtime/kolv-rt-core` — Zero-runtime `#![no_std]` C-ABI core (headers, allocator hooks, COW detach, foreign buffer views, Arrow C Data/Device & DLPack ABI structs).
@@ -39,8 +41,20 @@ A statically typed, AOT-compiled programming language built on Mutable Value Sem
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+kolv learn verify-all
 python3 benchmarks/run_m2.py --verify-outputs --iterations 10 --gate-check
 ```
+
+## Learning Kolv
+
+```sh
+kolv learn list                                        # browse the 8-chapter curriculum
+kolv learn check ch02 docs/tutorial/exercises/ch02_starter.kolv
+kolv learn quiz 02
+kolv learn report <logs_dir> --format markdown          # aggregate opt-in local telemetry
+```
+
+Telemetry is strictly local and opt-in: `kolv learn` only writes event logs when `--log-dir` is passed, and never makes network calls.
 
 ## License
 

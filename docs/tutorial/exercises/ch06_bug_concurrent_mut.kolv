@@ -1,0 +1,5 @@
+fn bad_parallel_collect():
+    var acc = Vec[Int].new()
+    parallel.scope(|s|
+        let t = s.fork(|| acc.push(1))
+    )
