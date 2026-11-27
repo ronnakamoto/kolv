@@ -1,0 +1,2 @@
+fn channel_is_ready(ch: in Channel[Int]) -> Bool:
+    return true

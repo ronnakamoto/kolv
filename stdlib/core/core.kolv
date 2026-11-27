@@ -1,0 +1,26 @@
+enum Ordering:
+    Less
+    Equal
+    Greater
+
+trait Eq:
+    fn eq(in self, other: in Self) -> Bool
+
+trait Ord:
+    fn cmp(in self, other: in Self) -> Ordering
+
+trait Hash:
+    fn hash_code(in self) -> U64
+
+trait DropMemory:
+    fn drop_mem(inout self)
+
+struct SliceMeta:
+    len: Int
+    stride: Int
+
+fn slice_is_empty(xs: in Slice[U8]) -> Bool:
+    return xs.len() == 0
+
+fn slice_from_raw_check(xs: in Slice[F64]) -> Int:
+    return xs.len()

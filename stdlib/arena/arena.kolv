@@ -1,0 +1,10 @@
+struct ArenaMetrics:
+    count: Int
+    gen_epoch: Int
+
+bundle Arena[T].at(id: Id[T]):
+    in    -> in T
+    inout -> inout T
+
+fn arena_metrics_empty() -> ArenaMetrics:
+    return ArenaMetrics(count: 0, gen_epoch: 1)

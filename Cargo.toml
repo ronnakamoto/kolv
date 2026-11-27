@@ -10,6 +10,8 @@ members = [
     "crates/kolv-types",
     "crates/kolv-cap",
     "crates/kolv-mir",
+    "runtime/kolv-rt-core",
+    "runtime/kolv-rt-sched",
 ]
 
 [workspace.package]
@@ -28,6 +30,8 @@ kolv-hir = { path = "crates/kolv-hir" }
 kolv-types = { path = "crates/kolv-types" }
 kolv-cap = { path = "crates/kolv-cap" }
 kolv-mir = { path = "crates/kolv-mir" }
+kolv-rt-core = { path = "runtime/kolv-rt-core" }
+kolv-rt-sched = { path = "runtime/kolv-rt-sched" }
 
 parking_lot = "0.12"
 rustc-hash = "2.1"

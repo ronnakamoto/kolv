@@ -312,14 +312,32 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn register_bundle(&mut self, bd: &kolv_hir::HirBundle) {
+        let mut gps = Vec::new();
         let target_name = match &bd.target_ty {
-            TypeExpr::Named { path, .. } => path.last().cloned().unwrap_or_default(),
+            TypeExpr::Named { path, args, .. } => {
+                for a in args {
+                    if let TypeExpr::Named {
+                        path: ap,
+                        args: inner,
+                        ..
+                    } = a
+                        && inner.is_empty()
+                        && ap.len() == 1
+                    {
+                        gps.push(ap[0].clone());
+                    }
+                }
+                path.last().cloned().unwrap_or_default()
+            }
             _ => "<anon>".to_owned(),
         };
+        if gps.is_empty() {
+            gps.push("T".to_owned());
+        }
         let arms = bd
             .arms
             .iter()
-            .map(|a| (a.mode, self.resolve_type_expr(&a.ret_ty, &["T".to_owned()])))
+            .map(|a| (a.mode, self.resolve_type_expr(&a.ret_ty, &gps)))
             .collect();
         self.bundles.insert(
             (target_name.clone(), bd.method_name.clone()),

@@ -89,6 +89,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kolv-rt-core"
+version = "0.1.0"
+
+[[package]]
+name = "kolv-rt-sched"
+version = "0.1.0"
+dependencies = [
+ "kolv-rt-core",
+ "parking_lot",
+]
+
+[[package]]
 name = "kolv-span"
 version = "0.1.0"
 dependencies = [

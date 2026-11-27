@@ -1,0 +1,10 @@
+bundle Vec[T].at(idx: Int):
+    in    -> in T
+    inout -> inout T
+    take  -> T
+
+fn vec_push_float(v: inout Vec[F64], val: F64):
+    v.push(val)
+
+fn vec_len_int(v: in Vec[Int]) -> Int:
+    return v.len()

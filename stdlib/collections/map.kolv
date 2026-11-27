@@ -1,0 +1,9 @@
+bundle Map[K, V].at(key: in K):
+    in    -> in V
+    inout -> inout V
+    take  -> V
+
+fn map_increment(table: inout Map[Str, Int], key: in Str) -> Int:
+    let next = table.entry(key, default: 0) + 1
+    table[key] = next
+    return next

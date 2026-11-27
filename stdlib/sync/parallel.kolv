@@ -1,0 +1,10 @@
+fn slice_sum(xs: in Slice[F64]) -> F64:
+    return 0.0
+
+fn parallel_sum_halves(xs: in Slice[F64]) -> F64:
+    let mid = xs.len() / 2
+    return parallel.scope(|s|
+        let a = s.fork(|| slice_sum(xs[..mid]))
+        let b = s.fork(|| slice_sum(xs[mid..]))
+        a.join() + b.join()
+    )

@@ -1,0 +1,6 @@
+struct StrHeaderInfo:
+    byte_len: Int
+    is_small_inline: Bool
+
+fn str_header_bytes(len: Int) -> StrHeaderInfo:
+    return StrHeaderInfo(byte_len: len, is_small_inline: len <= 23)

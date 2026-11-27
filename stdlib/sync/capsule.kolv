@@ -1,0 +1,6 @@
+fn capsule_increment_key(cap: in Shared[Capsule[Map[Str, Int]]], key: in Str) -> Int:
+    return cap.lock(|m: inout Map[Str, Int]|
+        let next = m.entry(key, default: 0) + 1
+        m[key] = next
+        return next
+    )
