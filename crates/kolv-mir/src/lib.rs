@@ -418,4 +418,54 @@ mod tests {
             });
         }
     }
+
+    #[test]
+    fn temporary_match_scrutinee_is_not_dropped_before_switch_tag() {
+        let src = "fn parse_pos(n: Int) -> Result[Int, Str]:\n    if n < 0:\n        return Err(\"neg\")\n    return Ok(n * 2)\n\nfn main() -> Int:\n    match parse_pos(21):\n        Ok(v) => v\n        Err(_e) => -1\n";
+        let out = compile_mir_source(FileId(199), src);
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        verify_mir_module(&out.module).expect("valid MIR");
+
+        let main_fn = out
+            .module
+            .functions
+            .iter()
+            .find(|f| f.name == "main")
+            .expect("main fn");
+        let switch_bb = main_fn
+            .blocks
+            .iter()
+            .find(|b| matches!(b.term, Terminator::SwitchTag { .. }))
+            .expect("SwitchTag block");
+        assert!(
+            !switch_bb
+                .insts
+                .iter()
+                .any(|i| matches!(i.kind, InstKind::RcDecLocal(_))),
+            "SwitchTag block must not drop scrutinee before switching: {}",
+            main_fn.dump()
+        );
+        let Terminator::SwitchTag { arms, .. } = &switch_bb.term else {
+            unreachable!();
+        };
+        for (_, arm_bb) in arms {
+            let arm = &main_fn.blocks[arm_bb.0 as usize];
+            let proj_idx = arm
+                .insts
+                .iter()
+                .position(|i| matches!(i.kind, InstKind::FieldProj { .. }))
+                .expect("FieldProj in match arm");
+            let dec_idx = arm
+                .insts
+                .iter()
+                .position(|i| matches!(i.kind, InstKind::RcDecLocal(_)))
+                .expect("post-use RcDecLocal in match arm");
+            assert!(
+                dec_idx > proj_idx,
+                "scrutinee RcDecLocal must follow FieldProj in arm {}: {}",
+                arm.label,
+                main_fn.dump()
+            );
+        }
+    }
 }

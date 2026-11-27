@@ -850,6 +850,9 @@ impl<'a> WasmFnLowerer<'a> {
         args: &[(kolv_mir::ParamOwnership, ValueId)],
         ret_ty: &Ty,
     ) -> Result<bool, LlvmCodegenError> {
+        if let Some(pushed) = self.emit_intrinsic_call(func, callee, args, ret_ty)? {
+            return Ok(pushed);
+        }
         if let Some(&fidx) = self.fn_indices.get(callee) {
             for (_, vid) in args {
                 self.emit_get(func, *vid)?;
@@ -859,11 +862,118 @@ impl<'a> WasmFnLowerer<'a> {
             let void_ret = target_fn.is_some_and(|mf| mf.uses_dps || mf.ret_ty == Ty::Unit);
             return Ok(!void_ret);
         }
-        if *ret_ty == Ty::Unit {
-            Ok(false)
-        } else {
-            func.instruction(&Instruction::I64Const(0));
-            Ok(true)
+        Ok(Self::emit_zero_for_ty(func, ret_ty))
+    }
+
+    fn emit_intrinsic_call(
+        &self,
+        func: &mut Function,
+        callee: &str,
+        args: &[(kolv_mir::ParamOwnership, ValueId)],
+        ret_ty: &Ty,
+    ) -> Result<Option<bool>, LlvmCodegenError> {
+        match callee {
+            "sqrt" | "method::sqrt" => {
+                if let Some((_, a0)) = args.first() {
+                    let ty = self.emit_get(func, *a0)?;
+                    match ty {
+                        ValType::I64 => {
+                            func.instruction(&Instruction::F64ConvertI64S);
+                        }
+                        ValType::F32 => {
+                            func.instruction(&Instruction::F64PromoteF32);
+                        }
+                        _ => {}
+                    }
+                    func.instruction(&Instruction::F64Sqrt);
+                    return Ok(Some(true));
+                }
+                Ok(Some(Self::emit_zero_for_ty(func, ret_ty)))
+            }
+            "method::to_f64" => {
+                if let Some((_, a0)) = args.first() {
+                    let ty = self.emit_get(func, *a0)?;
+                    match ty {
+                        ValType::I64 => {
+                            func.instruction(&Instruction::F64ConvertI64S);
+                        }
+                        ValType::F32 => {
+                            func.instruction(&Instruction::F64PromoteF32);
+                        }
+                        _ => {}
+                    }
+                    return Ok(Some(true));
+                }
+                Ok(Some(Self::emit_zero_for_ty(func, ret_ty)))
+            }
+            "method::to_f32" => {
+                if let Some((_, a0)) = args.first() {
+                    let ty = self.emit_get(func, *a0)?;
+                    match ty {
+                        ValType::I64 => {
+                            func.instruction(&Instruction::F32ConvertI64S);
+                        }
+                        ValType::F64 => {
+                            func.instruction(&Instruction::F32DemoteF64);
+                        }
+                        _ => {}
+                    }
+                    return Ok(Some(true));
+                }
+                Ok(Some(Self::emit_zero_for_ty(func, ret_ty)))
+            }
+            "method::to_int" | "method::to_i64" | "method::to_i32" | "method::to_u64"
+            | "method::to_u8" => {
+                if let Some((_, a0)) = args.first() {
+                    let ty = self.emit_get(func, *a0)?;
+                    match ty {
+                        ValType::F64 => {
+                            func.instruction(&Instruction::I64TruncF64S);
+                        }
+                        ValType::F32 => {
+                            func.instruction(&Instruction::I64TruncF32S);
+                        }
+                        _ => {}
+                    }
+                    return Ok(Some(true));
+                }
+                Ok(Some(Self::emit_zero_for_ty(func, ret_ty)))
+            }
+            "bit_shl" | "bit_shr" | "bit_and" | "bit_or" | "bit_xor" => {
+                if let (Some((_, a0)), Some((_, a1))) = (args.first(), args.get(1)) {
+                    self.emit_get_as_i64(func, *a0)?;
+                    self.emit_get_as_i64(func, *a1)?;
+                    let insn = match callee {
+                        "bit_shl" => Instruction::I64Shl,
+                        "bit_shr" => Instruction::I64ShrU,
+                        "bit_and" => Instruction::I64And,
+                        "bit_or" => Instruction::I64Or,
+                        _ => Instruction::I64Xor,
+                    };
+                    func.instruction(&insn);
+                    return Ok(Some(true));
+                }
+                Ok(Some(Self::emit_zero_for_ty(func, ret_ty)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn emit_zero_for_ty(func: &mut Function, ty: &Ty) -> bool {
+        match ty {
+            Ty::Unit => false,
+            Ty::F64 => {
+                func.instruction(&Instruction::F64Const(wasm_encoder::Ieee64::new(0)));
+                true
+            }
+            Ty::F32 => {
+                func.instruction(&Instruction::F32Const(wasm_encoder::Ieee32::new(0)));
+                true
+            }
+            _ => {
+                func.instruction(&Instruction::I64Const(0));
+                true
+            }
         }
     }
 

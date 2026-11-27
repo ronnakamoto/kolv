@@ -321,4 +321,94 @@ mod tests {
         let bc = emit_thinlto_bitcode_only("intrinsics_check", &mir).expect("bc");
         assert_ne!(bc.len(), 0);
     }
+
+    #[test]
+    fn wasm32_lowers_float_and_bit_intrinsics() {
+        let src = concat!(
+            "fn calc(n: Int) -> Int:\n",
+            "    let m = bit_and(bit_or(bit_shl(n, 2), 3), 255)\n",
+            "    let f = m.to_f64()\n",
+            "    let r = sqrt(f * f)\n",
+            "    return bit_xor(r.to_int(), 1)\n",
+        );
+        let mir = compile_source_to_mir(FileId(56), src).expect("mir");
+        let wasm = emit_wasm_artifact(
+            "intrinsics_wasm",
+            &mir,
+            WasmOptions {
+                target: WasmTarget::CoreWasm32,
+                stack_switching: false,
+            },
+        )
+        .expect("core wasm32 validates float and bit intrinsics");
+        assert!(wasm.wasm_bytes.starts_with(b"\0asm\x01\0\0\0"));
+    }
+
+    #[test]
+    fn slice_header_hoist_and_tree_borrows_alias_scopes() {
+        let src = concat!(
+            "fn scale_pair(a: in Slice[F64], b: in Slice[F64], out: inout Slice[F64], n: Int):\n",
+            "    for i in 0..n:\n",
+            "        out[i] = a[i] + b[i]\n",
+        );
+        let mir = compile_source_to_mir(FileId(57), src).expect("mir");
+        let ir = emit_llvm_ir("slice_scopes", &mir, None).expect("ir");
+        tpde_subset_check(&ir).expect("tpde legal");
+        assert!(ir.contains("kolv_slice_domain"), "{ir}");
+        assert!(ir.contains("!alias.scope"), "{ir}");
+        assert!(ir.contains("!noalias"), "{ir}");
+
+        // Verify `a` and `b` (both `in`) share no mutual !noalias list entry, whereas `out` (`inout`) excludes both.
+        let p0_scope = ir
+            .lines()
+            .find(|l| l.contains("kolv_slice_p0"))
+            .and_then(|l| l.split('=').next())
+            .map(str::trim)
+            .expect("p0 scope");
+        let p1_scope = ir
+            .lines()
+            .find(|l| l.contains("kolv_slice_p1"))
+            .and_then(|l| l.split('=').next())
+            .map(str::trim)
+            .expect("p1 scope");
+        let p2_scope = ir
+            .lines()
+            .find(|l| l.contains("kolv_slice_p2"))
+            .and_then(|l| l.split('=').next())
+            .map(str::trim)
+            .expect("p2 scope");
+        let mut checked_in_noalias = false;
+        let mut checked_out_noalias = false;
+        for line in ir.lines() {
+            if let Some((_, rhs)) = line.split_once("!alias.scope ")
+                && let Some((scope_id, after)) = rhs.split_once(", !noalias ")
+            {
+                let sc_def = ir
+                    .lines()
+                    .find(|l| l.starts_with(&format!("{} =", scope_id.trim())))
+                    .expect("scope md");
+                let na_def = ir
+                    .lines()
+                    .find(|l| l.starts_with(&format!("{} =", after.trim())))
+                    .expect("noalias md");
+                if sc_def.contains(p0_scope) || sc_def.contains(p1_scope) {
+                    checked_in_noalias = true;
+                    assert!(na_def.contains(p2_scope), "{na_def}");
+                    assert!(
+                        !na_def.contains(p0_scope) && !na_def.contains(p1_scope),
+                        "two `in` slices must not exclude each other: {na_def}"
+                    );
+                } else if sc_def.contains(p2_scope) && line.contains("store double") {
+                    checked_out_noalias = true;
+                    assert!(
+                        na_def.contains(p0_scope) && na_def.contains(p1_scope),
+                        "`inout` slice must exclude both `in` slices: {na_def}"
+                    );
+                }
+            }
+        }
+        assert!(checked_in_noalias && checked_out_noalias, "{ir}");
+        let obj = crate::release::compile_llvm_ir_to_object(&ir, "-O3", false).expect("clang -O3");
+        assert_ne!(obj.len(), 0);
+    }
 }

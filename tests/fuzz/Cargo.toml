@@ -1,0 +1,40 @@
+[package]
+name = "kolv-fuzz"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kolv-cap = { path = "../../crates/kolv-cap" }
+kolv-codegen-cranelift = { path = "../../crates/kolv-codegen-cranelift" }
+kolv-codegen-llvm = { path = "../../crates/kolv-codegen-llvm" }
+kolv-diag = { path = "../../crates/kolv-diag" }
+kolv-fmt = { path = "../../crates/kolv-fmt" }
+kolv-hir = { path = "../../crates/kolv-hir" }
+kolv-ksum = { path = "../../crates/kolv-ksum" }
+kolv-mir = { path = "../../crates/kolv-mir" }
+kolv-span = { path = "../../crates/kolv-span" }
+kolv-syntax = { path = "../../crates/kolv-syntax" }
+kolv-types = { path = "../../crates/kolv-types" }
+
+[[bin]]
+name = "fuzz_parser"
+path = "fuzz_targets/parser_target.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_typecheck"
+path = "fuzz_targets/typecheck_target.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "diff_backends"
+path = "fuzz_targets/diff_backends_target.rs"
+test = false
+doc = false

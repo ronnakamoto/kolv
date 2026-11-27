@@ -2,7 +2,7 @@
   "name": "kolv",
   "displayName": "Kolv Language Support",
   "description": "Language server, syntax highlighting, format-on-save, and ownership explanations for Kolv",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "publisher": "kolv-lang",
   "license": "MIT OR Apache-2.0",
   "engines": {

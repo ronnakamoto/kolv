@@ -226,4 +226,21 @@ mod tests {
             assert_eq!(parsed.syntax(fid).text(), buf);
         }
     }
+
+    #[test]
+    fn parser_recovers_with_progress_on_malformed_newline_tokens() {
+        let cases = [
+            "fn f():\n    =\n",
+            "fn f():\n    match x:\n        :\n",
+            "pub\nfn f():\n    return 1\n",
+            "fn f():\n    return g(\n|x|\n    :\n)\n",
+            "struct S:\n    :\n",
+            "enum E:\n    (\n",
+        ];
+        for (i, src) in cases.iter().enumerate() {
+            let fid = FileId(900 + i as u32);
+            let parsed = parse(fid, src);
+            assert_eq!(parsed.syntax(fid).text(), *src);
+        }
+    }
 }

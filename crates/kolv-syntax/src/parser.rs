@@ -299,11 +299,15 @@ impl Parser<'_> {
     fn parse_source_file(&mut self) {
         let m = self.start_raw();
         while !self.at(SyntaxKind::Eof) {
+            let before = self.sem_pos;
             while self.eat(SyntaxKind::Dedent) || self.eat(SyntaxKind::Indent) {}
             if self.at(SyntaxKind::Eof) {
                 break;
             }
             self.parse_top_level_item();
+            if self.sem_pos == before && !self.at(SyntaxKind::Eof) {
+                self.bump();
+            }
         }
         // Flush trailing trivia and EOF token before closing SourceFile.
         while self.raw_cursor < self.raw.len() {
@@ -365,8 +369,10 @@ impl Parser<'_> {
     }
 
     fn recover_to_top_level(&mut self) {
+        let mut first = true;
         while !self.at(SyntaxKind::Eof) {
-            if self.has_newline_before_current()
+            if !first
+                && self.has_newline_before_current()
                 && matches!(
                     self.current(),
                     SyntaxKind::FnKw
@@ -382,6 +388,7 @@ impl Parser<'_> {
             {
                 break;
             }
+            first = false;
             self.bump();
         }
     }
@@ -534,6 +541,7 @@ impl Parser<'_> {
         self.expect(SyntaxKind::Colon, "expected `:` before struct fields");
         if self.eat(SyntaxKind::Indent) {
             while !self.at(SyntaxKind::Dedent) && !self.at(SyntaxKind::Eof) {
+                let before = self.sem_pos;
                 let fm = self.start();
                 let _ = self.eat(SyntaxKind::PubKw);
                 if self.expect(SyntaxKind::Ident, "expected field name") {
@@ -543,6 +551,12 @@ impl Parser<'_> {
                 } else {
                     self.recover_line();
                     fm.complete(self, SyntaxKind::ErrorNode);
+                }
+                if self.sem_pos == before
+                    && !self.at(SyntaxKind::Dedent)
+                    && !self.at(SyntaxKind::Eof)
+                {
+                    self.bump();
                 }
             }
             let _ = self.eat(SyntaxKind::Dedent);
@@ -559,6 +573,7 @@ impl Parser<'_> {
         self.expect(SyntaxKind::Colon, "expected `:` before enum variants");
         if self.eat(SyntaxKind::Indent) {
             while !self.at(SyntaxKind::Dedent) && !self.at(SyntaxKind::Eof) {
+                let before = self.sem_pos;
                 let vm = self.start();
                 if self.expect(SyntaxKind::Ident, "expected enum variant name") {
                     if self.eat(SyntaxKind::LParen) {
@@ -579,6 +594,12 @@ impl Parser<'_> {
                     self.recover_line();
                     vm.complete(self, SyntaxKind::ErrorNode);
                 }
+                if self.sem_pos == before
+                    && !self.at(SyntaxKind::Dedent)
+                    && !self.at(SyntaxKind::Eof)
+                {
+                    self.bump();
+                }
             }
             let _ = self.eat(SyntaxKind::Dedent);
         }
@@ -594,6 +615,7 @@ impl Parser<'_> {
         self.expect(SyntaxKind::Colon, "expected `:` before trait body");
         if self.eat(SyntaxKind::Indent) {
             while !self.at(SyntaxKind::Dedent) && !self.at(SyntaxKind::Eof) {
+                let before = self.sem_pos;
                 let fm = self.start();
                 while self.at(SyntaxKind::At) {
                     self.parse_attribute();
@@ -603,6 +625,12 @@ impl Parser<'_> {
                 } else {
                     self.recover_line();
                     fm.complete(self, SyntaxKind::ErrorNode);
+                }
+                if self.sem_pos == before
+                    && !self.at(SyntaxKind::Dedent)
+                    && !self.at(SyntaxKind::Eof)
+                {
+                    self.bump();
                 }
             }
             let _ = self.eat(SyntaxKind::Dedent);
@@ -622,6 +650,7 @@ impl Parser<'_> {
         self.expect(SyntaxKind::Colon, "expected `:` before impl body");
         if self.eat(SyntaxKind::Indent) {
             while !self.at(SyntaxKind::Dedent) && !self.at(SyntaxKind::Eof) {
+                let before = self.sem_pos;
                 let fm = self.start();
                 while self.at(SyntaxKind::At) {
                     self.parse_attribute();
@@ -635,6 +664,12 @@ impl Parser<'_> {
                     self.recover_line();
                     fm.complete(self, SyntaxKind::ErrorNode);
                 }
+                if self.sem_pos == before
+                    && !self.at(SyntaxKind::Dedent)
+                    && !self.at(SyntaxKind::Eof)
+                {
+                    self.bump();
+                }
             }
             let _ = self.eat(SyntaxKind::Dedent);
         }
@@ -645,7 +680,14 @@ impl Parser<'_> {
         let m = self.start();
         if self.eat(SyntaxKind::Indent) {
             while !self.at(SyntaxKind::Dedent) && !self.at(SyntaxKind::Eof) {
+                let before = self.sem_pos;
                 self.parse_stmt();
+                if self.sem_pos == before
+                    && !self.at(SyntaxKind::Dedent)
+                    && !self.at(SyntaxKind::Eof)
+                {
+                    self.bump();
+                }
             }
             // Complete Block BEFORE eating Dedent so trailing comments/blank lines
             // stay outside the block at enclosing scope.
@@ -797,10 +839,12 @@ impl Parser<'_> {
     }
 
     fn recover_line(&mut self) {
+        let mut first = true;
         while !self.at(SyntaxKind::Eof) && !self.at(SyntaxKind::Dedent) {
-            if self.has_newline_before_current() {
+            if !first && self.has_newline_before_current() {
                 break;
             }
+            first = false;
             self.bump();
         }
     }
@@ -1037,7 +1081,11 @@ impl Parser<'_> {
                     | SyntaxKind::Dedent
                     | SyntaxKind::Eof
             ) {
+                let before = self.sem_pos;
                 self.parse_stmt();
+                if self.sem_pos == before {
+                    self.bump();
+                }
             }
         } else {
             self.parse_expr();
@@ -1077,6 +1125,7 @@ impl Parser<'_> {
         self.expect(SyntaxKind::Colon, "expected `:` before `match` arms");
         if self.eat(SyntaxKind::Indent) {
             while !self.at(SyntaxKind::Dedent) && !self.at(SyntaxKind::Eof) {
+                let before = self.sem_pos;
                 let am = self.start();
                 self.parse_pattern();
                 self.expect(SyntaxKind::FatArrow, "expected `=>` after match pattern");
@@ -1085,7 +1134,15 @@ impl Parser<'_> {
                 } else {
                     self.parse_expr();
                 }
-                am.complete(self, SyntaxKind::MatchArm);
+                if self.sem_pos == before
+                    && !self.at(SyntaxKind::Dedent)
+                    && !self.at(SyntaxKind::Eof)
+                {
+                    self.recover_line();
+                    am.complete(self, SyntaxKind::ErrorNode);
+                } else {
+                    am.complete(self, SyntaxKind::MatchArm);
+                }
             }
             let _ = self.eat(SyntaxKind::Dedent);
         }

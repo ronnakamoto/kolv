@@ -347,7 +347,7 @@ fn check_use(
     }
 }
 
-fn collect_inst_uses(kind: &InstKind, out: &mut Vec<ValueId>) {
+pub(crate) fn collect_inst_uses(kind: &InstKind, out: &mut Vec<ValueId>) {
     match kind {
         InstKind::Copy(v)
         | InstKind::StoreLocal(_, v)
@@ -430,7 +430,7 @@ fn collect_inst_uses(kind: &InstKind, out: &mut Vec<ValueId>) {
     }
 }
 
-fn collect_term_uses(term: &Terminator, out: &mut Vec<ValueId>) {
+pub(crate) fn collect_term_uses(term: &Terminator, out: &mut Vec<ValueId>) {
     match term {
         Terminator::Return(Some(v))
         | Terminator::Branch { cond: v, .. }

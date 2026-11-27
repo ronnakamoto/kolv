@@ -4,8 +4,8 @@ use std::fmt::Write as _;
 
 use kolv_hir::{BinaryOp, UnaryOp};
 use kolv_mir::{
-    BlockId, InstKind, LocalKind, LocalSlot, MirFn, MirInst, MirModule, Terminator, ValueId,
-    local_kind_of,
+    BlockId, InstKind, LocalKind, LocalSlot, MirFn, MirInst, MirModule, ParamOwnership, Terminator,
+    ValueId, local_kind_of,
 };
 use kolv_rt_core::RC_MAX;
 use kolv_types::Ty;
@@ -95,9 +95,21 @@ pub fn emit_llvm_ir(
 
     let mut used_syms: FxHashSet<RuntimeSym> = FxHashSet::default();
     let mut bodies = String::new();
+    let mut md_state = MdState {
+        next_id: 5,
+        defs: String::new(),
+    };
 
     for f in &mir.functions {
-        emit_fn(f, mir, &layouts, &local_fns, &mut used_syms, &mut bodies)?;
+        emit_fn(
+            f,
+            mir,
+            &layouts,
+            &local_fns,
+            &mut used_syms,
+            &mut md_state,
+            &mut bodies,
+        )?;
         bodies.push('\n');
     }
 
@@ -124,6 +136,9 @@ pub fn emit_llvm_ir(
             "!0 = !{!\"Kolv TBAA\"}\n!3 = !{!\"kolv_hdr\", !0, i64 0}\n!4 = !{!\"kolv_elem\", !0, i64 0}\n!1 = !{!3, !3, i64 0}\n!2 = !{!4, !4, i64 0}\n",
         );
     }
+    if !md_state.defs.is_empty() {
+        header.push_str(&md_state.defs);
+    }
     Ok(header)
 }
 
@@ -147,12 +162,61 @@ fn emit_str_globals(out: &mut String, strings: &[String]) {
     }
 }
 
+struct MdState {
+    next_id: usize,
+    defs: String,
+}
+
+impl MdState {
+    fn alloc_md(&mut self) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+}
+
+fn is_fixed_view_ty(ty: &Ty) -> bool {
+    matches!(
+        ty_head_name(ty),
+        Some("Slice" | "ArrowArrayView" | "ArrowDeviceArray" | "ArrowStream" | "DlPackTensor")
+    )
+}
+
+fn collect_hoistable_slice_params(f: &MirFn) -> Vec<(usize, LocalSlot, ParamOwnership)> {
+    let mut reassigned = FxHashSet::default();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            if let InstKind::StoreLocal(slot, _) = inst.kind {
+                reassigned.insert(slot);
+            }
+        }
+    }
+    f.params
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, p)| {
+            if is_fixed_view_ty(&p.ty)
+                && matches!(
+                    p.ownership,
+                    ParamOwnership::BorrowIn | ParamOwnership::BorrowInout
+                )
+                && !reassigned.contains(&p.slot)
+            {
+                Some((idx, p.slot, p.ownership))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 fn emit_fn(
     f: &MirFn,
     mir: &MirModule,
     layouts: &ModuleLayouts,
     local_fns: &FxHashMap<&str, &MirFn>,
     used_syms: &mut FxHashSet<RuntimeSym>,
+    md_state: &mut MdState,
     out: &mut String,
 ) -> Result<(), LlvmCodegenError> {
     let ret_ty = if f.uses_dps || f.ret_ty == Ty::Unit {
@@ -175,7 +239,7 @@ fn emit_fn(
     );
     let _ = writeln!(out, "fn_entry:");
 
-    let mut emitter = FnEmitter::new(f, mir, layouts, local_fns, used_syms, out);
+    let mut emitter = FnEmitter::new(f, mir, layouts, local_fns, used_syms, md_state, out);
     emitter.emit_entry_allocas();
     for bid in compute_rpo(f) {
         emitter.emit_block(&f.blocks[bid.0 as usize])?;
@@ -190,12 +254,15 @@ struct FnEmitter<'a> {
     layouts: &'a ModuleLayouts,
     local_fns: &'a FxHashMap<&'a str, &'a MirFn>,
     used_syms: &'a mut FxHashSet<RuntimeSym>,
+    md_state: &'a mut MdState,
     out: &'a mut String,
     local_ptrs: FxHashMap<LocalSlot, (String, LlvmTy)>,
     bparam_ptrs: FxHashMap<ValueId, (String, LlvmTy)>,
     values: FxHashMap<ValueId, (String, LlvmTy)>,
-    proj_addrs: FxHashMap<ValueId, String>,
+    proj_addrs: FxHashMap<ValueId, (String, String)>,
     loaded_from_slot: FxHashMap<ValueId, String>,
+    slot_buf_cache: FxHashMap<LocalSlot, (String, String, String)>,
+    val_buf_cache: FxHashMap<ValueId, (String, String, String)>,
     tmp_seq: usize,
     lbl_seq: usize,
 }
@@ -207,6 +274,7 @@ impl<'a> FnEmitter<'a> {
         layouts: &'a ModuleLayouts,
         local_fns: &'a FxHashMap<&'a str, &'a MirFn>,
         used_syms: &'a mut FxHashSet<RuntimeSym>,
+        md_state: &'a mut MdState,
         out: &'a mut String,
     ) -> Self {
         Self {
@@ -215,12 +283,15 @@ impl<'a> FnEmitter<'a> {
             layouts,
             local_fns,
             used_syms,
+            md_state,
             out,
             local_ptrs: FxHashMap::default(),
             bparam_ptrs: FxHashMap::default(),
             values: FxHashMap::default(),
             proj_addrs: FxHashMap::default(),
             loaded_from_slot: FxHashMap::default(),
+            slot_buf_cache: FxHashMap::default(),
+            val_buf_cache: FxHashMap::default(),
             tmp_seq: 0,
             lbl_seq: 0,
         }
@@ -329,7 +400,80 @@ impl<'a> FnEmitter<'a> {
                 );
             }
         }
+        self.hoist_slice_param_headers();
         let _ = writeln!(self.out, "  br label %bb{}", self.f.entry.0);
+    }
+
+    fn hoist_slice_param_headers(&mut self) {
+        let hoistable = collect_hoistable_slice_params(self.f);
+        if hoistable.is_empty() {
+            return;
+        }
+        let alias_suffixes = self.build_slice_alias_suffixes(&hoistable);
+        for ((idx, slot, _), alias_suffix) in hoistable.into_iter().zip(alias_suffixes) {
+            let param_name = format!("%p{idx}");
+            let (data_ptr, len) = self.emit_buf_ptr_len(&param_name);
+            self.slot_buf_cache
+                .insert(slot, (data_ptr, len, alias_suffix));
+        }
+    }
+
+    fn build_slice_alias_suffixes(
+        &mut self,
+        hoistable: &[(usize, LocalSlot, ParamOwnership)],
+    ) -> Vec<String> {
+        let has_mut = hoistable
+            .iter()
+            .any(|(_, _, ow)| *ow == ParamOwnership::BorrowInout);
+        if hoistable.len() < 2 || !has_mut {
+            return vec![String::new(); hoistable.len()];
+        }
+        let domain_id = self.md_state.alloc_md();
+        let _ = writeln!(
+            self.md_state.defs,
+            "!{domain_id} = distinct !{{!{domain_id}, !\"kolv_slice_domain\"}}"
+        );
+        let mut scopes = Vec::with_capacity(hoistable.len());
+        let mut lists = Vec::with_capacity(hoistable.len());
+        for (idx, _, _) in hoistable {
+            let s_id = self.md_state.alloc_md();
+            let l_id = self.md_state.alloc_md();
+            let _ = writeln!(
+                self.md_state.defs,
+                "!{s_id} = distinct !{{!{s_id}, !{domain_id}, !\"kolv_slice_p{idx}\"}}"
+            );
+            let _ = writeln!(self.md_state.defs, "!{l_id} = !{{!{s_id}}}");
+            scopes.push(s_id);
+            lists.push(l_id);
+        }
+        let mut out = Vec::with_capacity(hoistable.len());
+        for (pos, (_, _, ow)) in hoistable.iter().enumerate() {
+            let other: Vec<String> = hoistable
+                .iter()
+                .enumerate()
+                .filter_map(|(j, (_, _, other_ow))| {
+                    if j == pos {
+                        return None;
+                    }
+                    if *ow == ParamOwnership::BorrowInout
+                        || *other_ow == ParamOwnership::BorrowInout
+                    {
+                        Some(format!("!{}", scopes[j]))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let l_id = lists[pos];
+            if other.is_empty() {
+                out.push(format!(", !alias.scope !{l_id}"));
+            } else {
+                let n_id = self.md_state.alloc_md();
+                let _ = writeln!(self.md_state.defs, "!{n_id} = !{{{}}}", other.join(", "));
+                out.push(format!(", !alias.scope !{l_id}, !noalias !{n_id}"));
+            }
+        }
+        out
     }
 
     fn emit_block(&mut self, bb: &kolv_mir::MirBlock) -> Result<(), LlvmCodegenError> {
@@ -365,9 +509,17 @@ impl<'a> FnEmitter<'a> {
             InstKind::ConstUnit | InstKind::MakeClosure { .. } => {
                 Some(("0".to_owned(), LlvmTy::I64))
             }
-            InstKind::Copy(v)
-            | InstKind::MakeDynObject { value: v, .. }
-            | InstKind::ArenaViewEnter { arena: v } => Some(self.val(*v)?),
+            InstKind::Copy(v) => {
+                if let Some(vid) = inst.result
+                    && let Some(cached) = self.val_buf_cache.get(v).cloned()
+                {
+                    self.val_buf_cache.insert(vid, cached);
+                }
+                Some(self.val(*v)?)
+            }
+            InstKind::MakeDynObject { value: v, .. } | InstKind::ArenaViewEnter { arena: v } => {
+                Some(self.val(*v)?)
+            }
             InstKind::LoadLocal(slot) => self.emit_load_local(*slot, inst.result)?,
             InstKind::StoreLocal(slot, vid) => {
                 self.emit_store_local(*slot, *vid)?;
@@ -526,6 +678,9 @@ impl<'a> FnEmitter<'a> {
         );
         if let Some(vid) = res_id {
             self.loaded_from_slot.insert(vid, ptr);
+            if let Some(cached) = self.slot_buf_cache.get(&slot).cloned() {
+                self.val_buf_cache.insert(vid, cached);
+            }
         }
         Ok(Some((dst, lty)))
     }
@@ -728,11 +883,15 @@ impl<'a> FnEmitter<'a> {
         cont_id: ValueId,
         idx_id: ValueId,
     ) -> Result<(), LlvmCodegenError> {
-        let (buf_v, bt) = self.val(cont_id)?;
-        let buf = self.coerce(buf_v, bt, LlvmTy::Ptr);
+        let len = if let Some((_, cached_len, _)) = self.val_buf_cache.get(&cont_id).cloned() {
+            cached_len
+        } else {
+            let (buf_v, bt) = self.val(cont_id)?;
+            let buf = self.coerce(buf_v, bt, LlvmTy::Ptr);
+            self.emit_buf_ptr_len(&buf).1
+        };
         let (idx_v, it) = self.val(idx_id)?;
         let idx = self.coerce(idx_v, it, LlvmTy::I64);
-        let (_, len) = self.emit_buf_ptr_len(&buf);
         let oob = self.fresh_tmp();
         let trap_lbl = self.fresh_lbl("oob_trap");
         let ok_lbl = self.fresh_lbl("bounds_ok");
@@ -804,11 +963,16 @@ impl<'a> FnEmitter<'a> {
         ty: &Ty,
         res_id: Option<ValueId>,
     ) -> Result<(String, LlvmTy), LlvmCodegenError> {
-        let (bv, bt) = self.val(base_id)?;
-        let buf = self.coerce(bv, bt, LlvmTy::Ptr);
         let (iv, it) = self.val(idx_id)?;
         let idx = self.coerce(iv, it, LlvmTy::I64);
-        let (data_ptr, _) = self.emit_buf_ptr_len(&buf);
+        let (data_ptr, alias_suffix) =
+            if let Some((dp, _, suffix)) = self.val_buf_cache.get(&base_id).cloned() {
+                (dp, suffix)
+            } else {
+                let (bv, bt) = self.val(base_id)?;
+                let buf = self.coerce(bv, bt, LlvmTy::Ptr);
+                (self.emit_buf_ptr_len(&buf).0, String::new())
+            };
         let stride = elem_stride_for_ty(ty);
         let elem_addr = self.fresh_tmp();
         let elem_ir = llvm_ty_for(ty);
@@ -851,7 +1015,8 @@ impl<'a> FnEmitter<'a> {
             }
         }
         if let Some(vid) = res_id {
-            self.proj_addrs.insert(vid, elem_addr.clone());
+            self.proj_addrs
+                .insert(vid, (elem_addr.clone(), alias_suffix.clone()));
         }
         let dst = self.fresh_tmp();
         match stride {
@@ -859,7 +1024,7 @@ impl<'a> FnEmitter<'a> {
                 let raw = self.fresh_tmp();
                 let _ = writeln!(
                     self.out,
-                    "  {raw} = load i8, ptr {elem_addr}, align 1, !tbaa !2"
+                    "  {raw} = load i8, ptr {elem_addr}, align 1, !tbaa !2{alias_suffix}"
                 );
                 let _ = writeln!(self.out, "  {dst} = zext i8 {raw} to i64");
                 Ok((dst, LlvmTy::I64))
@@ -868,7 +1033,7 @@ impl<'a> FnEmitter<'a> {
                 let raw = self.fresh_tmp();
                 let _ = writeln!(
                     self.out,
-                    "  {raw} = load i16, ptr {elem_addr}, align 2, !tbaa !2"
+                    "  {raw} = load i16, ptr {elem_addr}, align 2, !tbaa !2{alias_suffix}"
                 );
                 let _ = writeln!(self.out, "  {dst} = zext i16 {raw} to i64");
                 Ok((dst, LlvmTy::I64))
@@ -877,7 +1042,7 @@ impl<'a> FnEmitter<'a> {
                 let raw = self.fresh_tmp();
                 let _ = writeln!(
                     self.out,
-                    "  {raw} = load i32, ptr {elem_addr}, align 4, !tbaa !2"
+                    "  {raw} = load i32, ptr {elem_addr}, align 4, !tbaa !2{alias_suffix}"
                 );
                 let _ = writeln!(self.out, "  {dst} = zext i32 {raw} to i64");
                 Ok((dst, LlvmTy::I64))
@@ -885,7 +1050,7 @@ impl<'a> FnEmitter<'a> {
             _ => {
                 let _ = writeln!(
                     self.out,
-                    "  {dst} = load {}, ptr {elem_addr}, align 8, !tbaa !2",
+                    "  {dst} = load {}, ptr {elem_addr}, align 8, !tbaa !2{alias_suffix}",
                     elem_ir.as_value_ir()
                 );
                 Ok((dst, elem_ir))
@@ -917,7 +1082,7 @@ impl<'a> FnEmitter<'a> {
         val_id: ValueId,
     ) -> Result<(), LlvmCodegenError> {
         let (v, vt) = self.val(val_id)?;
-        if let Some(elem_addr) = self.proj_addrs.get(&dest_id).cloned() {
+        if let Some((elem_addr, alias_suffix)) = self.proj_addrs.get(&dest_id).cloned() {
             let ety = self.f.value_ty(val_id);
             match elem_stride_for_ty(ety) {
                 1 => {
@@ -926,7 +1091,7 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(self.out, "  {r} = trunc i64 {vi} to i8");
                     let _ = writeln!(
                         self.out,
-                        "  store i8 {r}, ptr {elem_addr}, align 1, !tbaa !2"
+                        "  store i8 {r}, ptr {elem_addr}, align 1, !tbaa !2{alias_suffix}"
                     );
                 }
                 2 => {
@@ -935,7 +1100,7 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(self.out, "  {r} = trunc i64 {vi} to i16");
                     let _ = writeln!(
                         self.out,
-                        "  store i16 {r}, ptr {elem_addr}, align 2, !tbaa !2"
+                        "  store i16 {r}, ptr {elem_addr}, align 2, !tbaa !2{alias_suffix}"
                     );
                 }
                 4 if vt != LlvmTy::F32 => {
@@ -944,13 +1109,13 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(self.out, "  {r} = trunc i64 {vi} to i32");
                     let _ = writeln!(
                         self.out,
-                        "  store i32 {r}, ptr {elem_addr}, align 4, !tbaa !2"
+                        "  store i32 {r}, ptr {elem_addr}, align 4, !tbaa !2{alias_suffix}"
                     );
                 }
                 _ => {
                     let _ = writeln!(
                         self.out,
-                        "  store {} {v}, ptr {elem_addr}, align 8, !tbaa !2",
+                        "  store {} {v}, ptr {elem_addr}, align 8, !tbaa !2{alias_suffix}",
                         vt.as_value_ir()
                     );
                 }
@@ -1373,6 +1538,9 @@ impl<'a> FnEmitter<'a> {
         if callee == "method::len"
             && let Some((_, recv)) = args.first()
         {
+            if let Some((_, cached_len, _)) = self.val_buf_cache.get(recv).cloned() {
+                return Ok(IntrinsicResult::Value(cached_len, LlvmTy::I64));
+            }
             let (rv, rt) = self.val(*recv)?;
             let buf = self.coerce(rv, rt, LlvmTy::Ptr);
             let (_, len) = self.emit_buf_ptr_len(&buf);

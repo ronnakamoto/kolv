@@ -16,6 +16,22 @@ path = "../../tests/lsp_e2e/harness.rs"
 name = "pedagogy"
 path = "../../tests/pedagogy/verify_exercises.rs"
 
+[[test]]
+name = "abi_compat"
+path = "../../tests/abi_compat/layout_checks.rs"
+
+[[test]]
+name = "fuzz_parser"
+path = "../../tests/fuzz/fuzz_parser.rs"
+
+[[test]]
+name = "fuzz_typecheck"
+path = "../../tests/fuzz/fuzz_typecheck.rs"
+
+[[test]]
+name = "diff_backends"
+path = "../../tests/fuzz/diff_backends.rs"
+
 [dependencies]
 clap.workspace = true
 kolv-bindgen-py.workspace = true
@@ -37,6 +53,11 @@ kolv-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+kolv-rt-core.workspace = true
+kolv-rt-sched.workspace = true
+rustc-hash.workspace = true
 
 [lints]
 workspace = true

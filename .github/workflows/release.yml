@@ -1,0 +1,219 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-gate:
+    name: M0-M5 Release Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Lean 4 toolchain
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o /tmp/elan-init.sh
+          sh /tmp/elan-init.sh -y --default-toolchain "$(cat proofs/lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Verify M0 Lean 4 formal core and axiom audit
+        run: |
+          cd proofs
+          lake build
+          lake env lean --run KolvCore/CheckAxioms.lean
+          lake exe check_axioms
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install native build and Python test deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm-dev
+          python3 -m pip install --upgrade pip pytest numpy
+
+      - name: Run M1-M5 formatting, clippy, workspace tests, fuzzers, and interop
+        run: |
+          cargo fmt --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+          cargo test --test m1_stress --test abi_compat --test lsp_e2e --test pedagogy --test fuzz_parser --test fuzz_typecheck --test diff_backends
+          cargo run --release -p kolv-cli -- learn verify-all
+          python3 -m pytest -v tests/py_interop/
+
+  build-release:
+    name: Build Release (${{ matrix.target }})
+    needs: release-gate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+            cross_cc: ''
+            exe_ext: ''
+            lib_prefix: lib
+            lib_ext: a
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+            cross_cc: aarch64-linux-gnu-gcc
+            exe_ext: ''
+            lib_prefix: lib
+            lib_ext: a
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            cross_cc: ''
+            exe_ext: ''
+            lib_prefix: lib
+            lib_ext: a
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            cross_cc: ''
+            exe_ext: ''
+            lib_prefix: lib
+            lib_ext: a
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            cross_cc: ''
+            exe_ext: .exe
+            lib_prefix: ''
+            lib_ext: lib
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Linux cross-compiler when targeting aarch64
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Build release binary and runtime archives
+        env:
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release --target ${{ matrix.target }} -p kolv-cli -p kolv-rt-core -p kolv-rt-sched
+
+      - name: Package release archive (POSIX)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME:-v1.0.0}"
+          STAGE="dist/kolv-${VERSION}-${{ matrix.target }}"
+          mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/docs"
+          cp "target/${{ matrix.target }}/release/kolv${{ matrix.exe_ext }}" "$STAGE/bin/"
+          cp "target/${{ matrix.target }}/release/${{ matrix.lib_prefix }}kolv_rt_core.${{ matrix.lib_ext }}" "$STAGE/lib/"
+          cp "target/${{ matrix.target }}/release/${{ matrix.lib_prefix }}kolv_rt_sched.${{ matrix.lib_ext }}" "$STAGE/lib/"
+          cp -R stdlib "$STAGE/stdlib"
+          cp docs/abi.md "$STAGE/docs/abi.md"
+          cp CHANGELOG.md "$STAGE/CHANGELOG.md"
+          cp README.md "$STAGE/README.md"
+          tar -C dist -czf "dist/kolv-${VERSION}-${{ matrix.target }}.tar.gz" "kolv-${VERSION}-${{ matrix.target }}"
+
+      - name: Package release archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $version = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v1.0.0" }
+          $stage = "dist/kolv-$version-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "$stage/bin", "$stage/lib", "$stage/docs" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/kolv.exe" "$stage/bin/"
+          Copy-Item "target/${{ matrix.target }}/release/kolv_rt_core.lib" "$stage/lib/"
+          Copy-Item "target/${{ matrix.target }}/release/kolv_rt_sched.lib" "$stage/lib/"
+          Copy-Item -Recurse stdlib "$stage/stdlib"
+          Copy-Item docs/abi.md "$stage/docs/abi.md"
+          Copy-Item CHANGELOG.md "$stage/CHANGELOG.md"
+          Copy-Item README.md "$stage/README.md"
+          Compress-Archive -Path $stage -DestinationPath "dist/kolv-$version-${{ matrix.target }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kolv-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+
+  package-vscode:
+    name: Package VS Code Extension
+    needs: release-gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build .vsix package
+        run: |
+          mkdir -p dist
+          VERSION="${GITHUB_REF_NAME:-v1.0.0}"
+          cd editors/vscode
+          npx --yes @vscode/vsce package --no-dependencies --out "../../dist/kolv-vscode-${VERSION}.vsix"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kolv-vscode-extension
+          path: dist/*.vsix
+
+  publish-release:
+    name: Checksums, SLSA Provenance & Publish
+    needs:
+      - build-release
+      - package-vscode
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum *.tar.gz *.zip *.vsix > SHA256SUMS.txt
+
+      - name: Attest SLSA Build Level 3 Provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/*.tar.gz
+            release-assets/*.zip
+            release-assets/*.vsix
+            release-assets/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/*.tar.gz
+            release-assets/*.zip
+            release-assets/*.vsix
+            release-assets/SHA256SUMS.txt
+          generate_release_notes: true

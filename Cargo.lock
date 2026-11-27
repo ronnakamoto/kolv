@@ -722,7 +722,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "kolv-bindgen-py"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "kolv-cap",
  "kolv-codegen-cranelift",
@@ -740,7 +740,7 @@ dependencies = [
 
 [[package]]
 name = "kolv-cap"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "kolv-db",
  "kolv-diag",
@@ -753,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "kolv-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "kolv-bindgen-py",
@@ -769,9 +769,12 @@ dependencies = [
  "kolv-lsp",
  "kolv-mir",
  "kolv-pkg",
+ "kolv-rt-core",
+ "kolv-rt-sched",
  "kolv-span",
  "kolv-syntax",
  "kolv-types",
+ "rustc-hash",
  "serde",
  "serde_json",
  "tokio",
@@ -779,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "kolv-codegen-cranelift"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -802,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "kolv-codegen-llvm"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "kolv-cap",
  "kolv-codegen-cranelift",
@@ -822,7 +825,7 @@ dependencies = [
 
 [[package]]
 name = "kolv-db"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "kolv-span",
  "parking_lot",
@@ -832,7 +835,7 @@ dependencies = [
 
 [[package]]
 name = "kolv-diag"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "kolv-span",
  "serde",
@@ -842,7 +845,7 @@ dependencies = [
 
 [[package]]
 name = "kolv-explain"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "kolv-cap",
  "kolv-diag",
@@ -858,7 +861,7 @@ dependencies = [
 
 [[package]]
 name = "kolv-fmt"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "kolv-span",
  "kolv-syntax",
@@ -867,7 +870,7 @@ dependencies = [
 
 [[package]]
 name = "kolv-hir"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "kolv-db",
  "kolv-diag",
@@ -878,7 +881,7 @@ dependencies = [
 
 [[package]]
 name = "kolv-ksum"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bincode",
  "blake2",
@@ -895,7 +898,7 @@ dependencies = [
 
 [[package]]
 name = "kolv-lsp"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "kolv-cap",
  "kolv-db",
@@ -918,7 +921,7 @@ dependencies = [
 
 [[package]]
 name = "kolv-mir"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "kolv-cap",
  "kolv-db",
@@ -933,7 +936,7 @@ dependencies = [
 
 [[package]]
 name = "kolv-pkg"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "kolv-cap",
  "kolv-codegen-cranelift",
@@ -955,11 +958,11 @@ dependencies = [
 
 [[package]]
 name = "kolv-rt-core"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "kolv-rt-sched"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "kolv-rt-core",
  "parking_lot",
@@ -967,7 +970,7 @@ dependencies = [
 
 [[package]]
 name = "kolv-span"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "rustc-hash",
  "serde",
@@ -975,7 +978,7 @@ dependencies = [
 
 [[package]]
 name = "kolv-syntax"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "kolv-db",
  "kolv-diag",
@@ -984,7 +987,7 @@ dependencies = [
 
 [[package]]
 name = "kolv-types"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "kolv-db",
  "kolv-diag",

@@ -4,18 +4,88 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
+  proofs:
+    name: Lean 4 Formal Core & Axiom Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Lean 4 toolchain
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o /tmp/elan-init.sh
+          sh /tmp/elan-init.sh -y --default-toolchain "$(cat proofs/lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build proofs and audit axioms
+        run: |
+          cd proofs
+          lake build
+          lake env lean --run KolvCore/CheckAxioms.lean
+          lake exe check_axioms
+
   rust:
+    name: Build & Test (${{ matrix.os }})
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Install Linux Clang toolchain
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm-dev
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - run: cargo test --test m1_stress --test abi_compat --test lsp_e2e --test pedagogy --test fuzz_parser --test fuzz_typecheck --test diff_backends
+      - name: Verify curriculum & Python interop on Unix hosts
+        if: matrix.os != 'windows-latest'
+        run: |
+          cargo run --release -p kolv-cli -- learn verify-all
+          python3 -m pytest -v tests/py_interop/
+
+  sanitizers:
+    name: Runtime Sanitizers (ASan & TSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - name: Runtime ASan sweep
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+        run: |
+          cargo +nightly test -p kolv-rt-core -p kolv-rt-sched --target x86_64-unknown-linux-gnu
+      - name: Runtime TSan sweep
+        env:
+          RUSTFLAGS: -Zsanitizer=thread -Cunsafe-allow-abi-mismatch=sanitizer
+        run: |
+          cargo +nightly test --lib -p kolv-rt-core -p kolv-rt-sched --target x86_64-unknown-linux-gnu -- --test-threads=1
+
+  continuous-fuzz:
+    name: Scheduled Continuous Fuzzing
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Timed parser, typecheck, and differential fuzzing
+        env:
+          KOLV_FUZZ_SECONDS: 300
+          KOLV_FUZZ_ITERS: 25000
+          KOLV_DIFF_ITERS: 150
+        run: |
+          cargo test --release --test fuzz_parser --test fuzz_typecheck --test diff_backends

@@ -31,9 +31,14 @@ A statically typed, AOT-compiled programming language built on Mutable Value Sem
 - `benchmarks/case_studies/` — Real-world Arrow ETL, DLPack tensor normalization/stencil, and Arena/`@fip` CLI case studies (`run_m4.py`, `RESULTS.md`).
 - `tests/py_interop/` — End-to-end `pytest` interop suite verifying zero-copy `Py_buffer`, Arrow C Data/Device/Stream, DLPack transfers, PEP 703 slots, and multi-threaded zero-leak stress runs.
 - `tests/lsp_e2e/` — JSON-RPC stdio end-to-end LSP tests and incremental latency benchmark.
-- `tests/pedagogy/` — Onboarding study protocol, sample cohort telemetry, and end-to-end `kolv learn` verification suite.
+- `tests/pedagogy/` — Onboarding study protocol, pilot cohort telemetry fixture (`sample_telemetry_report.json`), and end-to-end `kolv learn` verification suite.
 - `tests/m1_stress/` — Native execution, COW, Arena, `@fip` TRMC/reuse, parallel `Capsule`, and zero-copy C FFI stress suite.
+- `tests/abi_compat/` — Frozen v1.0.0 ABI layout/C-caller interoperability checks, golden `.ksum` roundtrip fixture, and 140-program source stability suite.
+- `tests/fuzz/` — Deterministic parser/CST/formatter/`.ksum` fuzzer, grammar-guided type/safety/MIR fuzzer, 5-backend differential oracle, Clang ASan/UBSan & TSan sweeps, and `cargo-fuzz` targets.
 - `tests/ui/codegen/` — LLVM `noalias`/SIMD auto-vectorization, TPDE-legal IR subset, and WASM Component fixtures.
+- `proofs/` — Lean 4 machine-checked M0 formalization (`KolvCore`) and axiom audit executable (`lake exe check_axioms`).
+- `docs/abi.md` — Frozen v1.0.0 binary layout, calling convention, interop struct sizes, `.ksum` wire format, and runtime symbol split specification.
+- `CHANGELOG.md` — Kolv 1.0.0 release summary and benchmark verification record.
 - `runtime/kolv-rt-core` — Zero-runtime `#![no_std]` C-ABI core (headers, allocator hooks, COW detach, foreign buffer views, Arrow C Data/Device & DLPack ABI structs).
 - `runtime/kolv-rt-sched` — Opt-in structured concurrency pool, `Capsule[T]`, `Channel[T]`, HTTP/1.1 client, and lexical capability handler stacks.
 - `stdlib/` — Foundational Kolv v1 libraries (`core`, `collections`, `arena`, `sync`, `io`, `json`, `http`, `cli`, `testing`, `ffi`, `arrow_c`, `dlpack`).
@@ -41,10 +46,12 @@ A statically typed, AOT-compiled programming language built on Mutable Value Sem
 ## Building & Testing
 
 ```sh
+cd proofs && lake build && lake env lean --run KolvCore/CheckAxioms.lean && lake exe check_axioms
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-kolv learn verify-all
+cargo test --test m1_stress --test abi_compat --test lsp_e2e --test pedagogy --test fuzz_parser --test fuzz_typecheck --test diff_backends
+cargo run --release -p kolv-cli -- learn verify-all
 python3 -m pytest -v tests/py_interop/
 python3 benchmarks/run_m2.py --verify-outputs --iterations 10 --gate-check
 python3 benchmarks/case_studies/run_m4.py --verify-only

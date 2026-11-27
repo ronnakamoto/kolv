@@ -6,9 +6,10 @@ use kolv_types::Ty;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ir::{
-    ExternalFnSummary, InstKind, LocalKind, MirFn, MirInst, MirModule, ParamOwnership, PassTag,
-    Provenance, Terminator, ValueId, local_kind_of,
+    BlockId, ExternalFnSummary, InstKind, LocalKind, MirBlock, MirFn, MirInst, MirModule,
+    ParamOwnership, PassTag, Provenance, Terminator, ValueId, local_kind_of,
 };
+use crate::verify::{collect_inst_uses, collect_term_uses};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OwnershipState {
@@ -216,25 +217,208 @@ fn insert_capsule_detaches(f: &mut MirFn) {
     }
 }
 
+struct RcRewriteCtx<'a> {
+    is_fip: bool,
+    value_states: &'a [OwnershipState],
+    owned_consume_counts: &'a FxHashMap<ValueId, usize>,
+    escaped_vals: &'a FxHashSet<ValueId>,
+    live_past_end: &'a FxHashSet<ValueId>,
+    structs: &'a FxHashMap<String, Vec<(String, Ty)>>,
+    value_types: &'a [Ty],
+}
+
 fn insert_perceus_rc(f: &mut MirFn, structs: &FxHashMap<String, Vec<(String, Ty)>>) {
     let value_states = classify_ownership_states(f, structs);
     let (owned_consume_counts, escaped_vals) = collect_consumed_and_escaped(f, &value_states);
+    let live_past_end = collect_live_past_block_end(f);
     let slot_copies = collect_slot_alias_copies(f, structs);
 
     let value_types = f.value_types.clone();
-    let is_fip = f.is_fip;
+    let ctx = RcRewriteCtx {
+        is_fip: f.is_fip,
+        value_states: &value_states,
+        owned_consume_counts: &owned_consume_counts,
+        escaped_vals: &escaped_vals,
+        live_past_end: &live_past_end,
+        structs,
+        value_types: &value_types,
+    };
     for bb in &mut f.blocks {
-        rewrite_block_rc(
-            bb,
-            is_fip,
-            &value_states,
-            &owned_consume_counts,
-            &escaped_vals,
-            structs,
-            &value_types,
-        );
+        rewrite_block_rc(bb, &ctx);
         insert_slot_copy_incs(bb, &slot_copies);
     }
+    if !f.is_fip {
+        insert_switch_scrutinee_drops(f, &value_states, &escaped_vals, structs);
+    }
+}
+
+fn collect_live_past_block_end(f: &MirFn) -> FxHashSet<ValueId> {
+    let mut def_block: FxHashMap<ValueId, BlockId> = FxHashMap::default();
+    for bb in &f.blocks {
+        for &(pv, _) in &bb.params {
+            def_block.insert(pv, bb.id);
+        }
+        for inst in &bb.insts {
+            if let Some(res) = inst.result {
+                def_block.insert(res, bb.id);
+            }
+        }
+    }
+
+    let mut live_past_end = FxHashSet::default();
+    let mut uses = Vec::new();
+    for bb in &f.blocks {
+        uses.clear();
+        collect_term_uses(&bb.term, &mut uses);
+        live_past_end.extend(uses.iter().copied());
+        for inst in &bb.insts {
+            uses.clear();
+            collect_inst_uses(&inst.kind, &mut uses);
+            for &u in &uses {
+                if def_block.get(&u) != Some(&bb.id) {
+                    live_past_end.insert(u);
+                }
+            }
+        }
+    }
+    live_past_end
+}
+
+fn insert_switch_scrutinee_drops(
+    f: &mut MirFn,
+    value_states: &[OwnershipState],
+    escaped_vals: &FxHashSet<ValueId>,
+    structs: &FxHashMap<String, Vec<(String, Ty)>>,
+) {
+    let candidates = collect_switch_scrutinee_candidates(f, value_states, escaped_vals, structs);
+    let mut uses = Vec::new();
+    for (def_bid, scrutinee, ty, kind, arm_targets) in candidates {
+        if !can_drop_scrutinee_in_arms(f, def_bid, scrutinee, &arm_targets, &mut uses) {
+            continue;
+        }
+        for arm_bid in arm_targets {
+            let arm_bb = &mut f.blocks[arm_bid.0 as usize];
+            if arm_bb.is_defer_cleanup {
+                continue;
+            }
+            let mut last_use_idx = None;
+            for (idx, inst) in arm_bb.insts.iter().enumerate() {
+                uses.clear();
+                collect_inst_uses(&inst.kind, &mut uses);
+                if uses.contains(&scrutinee) {
+                    last_use_idx = Some(idx);
+                }
+            }
+            let insert_pos = last_use_idx.map_or(0, |i| i + 1);
+            let dec = if kind == LocalKind::SharedAtomic {
+                InstKind::RcDecAtomic(scrutinee)
+            } else {
+                InstKind::RcDecLocal(scrutinee)
+            };
+            let span = last_use_idx
+                .map(|i| arm_bb.insts[i].span)
+                .or_else(|| arm_bb.insts.first().map(|i| i.span))
+                .unwrap_or_else(|| Span::empty(kolv_span::FileId(0), 0));
+            arm_bb.insts.insert(
+                insert_pos,
+                MirInst {
+                    result: None,
+                    ty: ty.clone(),
+                    kind: dec,
+                    span,
+                    origin: Provenance::new(
+                        PassTag::Perceus,
+                        "drop temporary match scrutinee after destructuring",
+                    ),
+                },
+            );
+        }
+    }
+}
+
+fn collect_switch_scrutinee_candidates(
+    f: &MirFn,
+    value_states: &[OwnershipState],
+    escaped_vals: &FxHashSet<ValueId>,
+    structs: &FxHashMap<String, Vec<(String, Ty)>>,
+) -> Vec<(BlockId, ValueId, Ty, LocalKind, Vec<BlockId>)> {
+    let mut out = Vec::new();
+    for bb in &f.blocks {
+        let Terminator::SwitchTag {
+            scrutinee,
+            arms,
+            default_bb,
+        } = &bb.term
+        else {
+            continue;
+        };
+        let s = *scrutinee;
+        if !bb.insts.iter().any(|i| i.result == Some(s))
+            || is_store_or_param_defined(&bb.insts, s)
+            || value_states.get(s.0 as usize).copied() != Some(OwnershipState::OwnedUnique)
+            || escaped_vals.contains(&s)
+        {
+            continue;
+        }
+        let ty = f
+            .value_types
+            .get(s.0 as usize)
+            .cloned()
+            .unwrap_or(Ty::Error);
+        let kind = local_kind_of(&ty, structs);
+        if !matches!(
+            kind,
+            LocalKind::BoxedAcyclic | LocalKind::CowContainer | LocalKind::SharedAtomic
+        ) {
+            continue;
+        }
+        let mut seen = FxHashSet::default();
+        let mut targets = Vec::new();
+        for (_, b) in arms {
+            if seen.insert(*b) {
+                targets.push(*b);
+            }
+        }
+        if let Some(dbb) = default_bb
+            && seen.insert(*dbb)
+        {
+            targets.push(*dbb);
+        }
+        if !targets.is_empty() {
+            out.push((bb.id, s, ty, kind, targets));
+        }
+    }
+    out
+}
+
+fn can_drop_scrutinee_in_arms(
+    f: &MirFn,
+    def_bid: BlockId,
+    scrutinee: ValueId,
+    arm_targets: &[BlockId],
+    uses: &mut Vec<ValueId>,
+) -> bool {
+    let arm_set: FxHashSet<BlockId> = arm_targets.iter().copied().collect();
+    for bb in &f.blocks {
+        if bb.id == def_bid {
+            continue;
+        }
+        uses.clear();
+        collect_term_uses(&bb.term, uses);
+        if uses.contains(&scrutinee) {
+            return false;
+        }
+        if !arm_set.contains(&bb.id) {
+            for inst in &bb.insts {
+                uses.clear();
+                collect_inst_uses(&inst.kind, uses);
+                if uses.contains(&scrutinee) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Finds heap values loaded from one local slot and stored into a different slot
@@ -430,15 +614,7 @@ fn collect_consumed_and_escaped(
     (owned_consume_counts, escaped_vals)
 }
 
-fn rewrite_block_rc(
-    bb: &mut crate::ir::MirBlock,
-    is_fip: bool,
-    value_states: &[OwnershipState],
-    owned_consume_counts: &FxHashMap<ValueId, usize>,
-    escaped_vals: &FxHashSet<ValueId>,
-    structs: &FxHashMap<String, Vec<(String, Ty)>>,
-    value_types: &[Ty],
-) {
+fn rewrite_block_rc(bb: &mut MirBlock, ctx: &RcRewriteCtx<'_>) {
     let mut seen_consumes: FxHashMap<ValueId, usize> = FxHashMap::default();
     let mut new_insts = Vec::with_capacity(bb.insts.len());
     let defs_in_block: Vec<(ValueId, Ty, Span, LocalKind)> = bb
@@ -446,7 +622,7 @@ fn rewrite_block_rc(
         .iter()
         .filter_map(|i| {
             let v = i.result?;
-            let k = local_kind_of(&i.ty, structs);
+            let k = local_kind_of(&i.ty, ctx.structs);
             Some((v, i.ty.clone(), i.span, k))
         })
         .collect();
@@ -454,11 +630,11 @@ fn rewrite_block_rc(
     for inst in std::mem::take(&mut bb.insts) {
         let extra_incs = collect_extra_consumes(
             &inst.kind,
-            value_states,
-            owned_consume_counts,
+            ctx.value_states,
+            ctx.owned_consume_counts,
             &mut seen_consumes,
-            structs,
-            value_types,
+            ctx.structs,
+            ctx.value_types,
         );
         for (v, ty, kind) in extra_incs {
             let rc_kind = match kind {
@@ -476,10 +652,11 @@ fn rewrite_block_rc(
         new_insts.push(inst);
     }
 
-    if !is_fip && !bb.is_defer_cleanup {
+    if !ctx.is_fip && !bb.is_defer_cleanup {
         for (v, ty, span, kind) in defs_in_block {
-            if value_states[v.0 as usize] == OwnershipState::OwnedUnique
-                && !escaped_vals.contains(&v)
+            if ctx.value_states[v.0 as usize] == OwnershipState::OwnedUnique
+                && !ctx.escaped_vals.contains(&v)
+                && !ctx.live_past_end.contains(&v)
                 && matches!(
                     kind,
                     LocalKind::BoxedAcyclic | LocalKind::CowContainer | LocalKind::SharedAtomic
