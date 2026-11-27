@@ -1,0 +1,10 @@
+/target
+/proofs/.lake
+*.profraw
+*.profdata
+*.whl
+*.o
+*.so
+*.dylib
+*.dll
+.DS_Store
