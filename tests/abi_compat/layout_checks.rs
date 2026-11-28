@@ -411,6 +411,16 @@ fn precompiled_c_caller_links_cranelift_and_llvm_abi_compat() {
     compile_c_obj(&c_src, &c_obj_sched, &["-DKOLV_TEST_SCHED"]);
 
     let mir = compile_mir_clean(20, ABI_CALLER_KOLV_SOURCE);
+    let mir_stats = ExplainStats::collect(&mir);
+    let triple_stats = mir_stats
+        .get_fn("abi_make_triple")
+        .expect("abi_make_triple stats");
+    assert!(triple_stats.uses_dps, "abi_make_triple must lower via DPS");
+    assert_eq!(
+        triple_stats.fresh_allocs, 0,
+        "DPS abi_make_triple must not heap-allocate a temporary Triple"
+    );
+    assert_eq!(triple_stats.dps_writes, 3);
     let clif_art = emit_aot_object("abi_caller_clif", &mir).expect("clif aot");
     let llvm_art = emit_release_artifact(
         "abi_caller_llvm",

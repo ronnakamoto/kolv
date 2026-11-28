@@ -22,7 +22,7 @@ pub fn run_dps_and_trmc(module: &mut MirModule) {
         if !f.uses_trmc
             && structs.contains_key(&ty_head_name(&f.ret_ty))
             && layout_of(&f.ret_ty, &structs).size > 16
-            && let Some(orig_ret) = apply_dps_callee(f)
+            && let Some(orig_ret) = apply_dps_callee(f, &structs)
         {
             dps_callees.insert(f.name.clone(), orig_ret);
         }
@@ -274,7 +274,59 @@ fn rewrite_base_arm(f: &mut MirFn, arm_bb: BlockId, hole_param: ValueId, done_bb
     };
 }
 
-fn apply_dps_callee(f: &mut MirFn) -> Option<Ty> {
+struct DpsAllocPlan {
+    alloc_idx: usize,
+    span: Span,
+    fields: Vec<(String, usize, ValueId)>,
+}
+
+fn extract_unique_alloc_struct_plan(
+    f: &MirFn,
+    bidx: usize,
+    ret_val: ValueId,
+    structs: &FxHashMap<String, Vec<(String, Ty)>>,
+) -> Option<DpsAllocPlan> {
+    if count_value_uses(f, ret_val) != 1 {
+        return None;
+    }
+    f.blocks[bidx]
+        .insts
+        .iter()
+        .enumerate()
+        .find_map(|(idx, inst)| {
+            if inst.result == Some(ret_val)
+                && let InstKind::AllocStruct { name, fields } = &inst.kind
+                && let Some(struct_fields) = structs.get(name)
+            {
+                let resolved: Option<Vec<(String, usize, ValueId)>> = fields
+                    .iter()
+                    .map(|(fname, fv)| {
+                        let fidx = struct_fields
+                            .iter()
+                            .position(|(sf, _)| sf == fname)
+                            .or_else(|| {
+                                fname
+                                    .strip_prefix('_')
+                                    .unwrap_or(fname)
+                                    .parse::<usize>()
+                                    .ok()
+                            })
+                            .filter(|&i| i < struct_fields.len())?;
+                        Some((fname.clone(), fidx, *fv))
+                    })
+                    .collect();
+                resolved.map(|resolved_fields| DpsAllocPlan {
+                    alloc_idx: idx,
+                    span: inst.span,
+                    fields: resolved_fields,
+                })
+            } else {
+                None
+            }
+        })
+}
+
+fn apply_dps_callee(f: &mut MirFn, structs: &FxHashMap<String, Vec<(String, Ty)>>) -> Option<Ty> {
     let orig_ret = f.ret_ty.clone();
     let dest_slot = LocalSlot(f.locals.len() as u32);
     f.locals.push(LocalSlotInfo {
@@ -294,29 +346,61 @@ fn apply_dps_callee(f: &mut MirFn) -> Option<Ty> {
     let mut did_rewrite = false;
     for bidx in 0..f.blocks.len() {
         if let Terminator::Return(Some(ret_val)) = f.blocks[bidx].term {
-            let span = f.blocks[bidx]
+            let alloc_plan = extract_unique_alloc_struct_plan(f, bidx, ret_val, structs);
+            let fallback_span = f.blocks[bidx]
                 .insts
                 .last()
                 .map_or_else(|| Span::empty(kolv_span::FileId(0), 0), |i| i.span);
             let dest_v = alloc_value(f, orig_ret.clone());
-            f.blocks[bidx].insts.push(MirInst {
-                result: Some(dest_v),
-                ty: orig_ret.clone(),
-                kind: InstKind::LoadLocal(dest_slot),
-                span,
-                origin: Provenance::new(PassTag::Dps, "load DPS destination pointer"),
-            });
-            f.blocks[bidx].insts.push(MirInst {
-                result: None,
-                ty: Ty::Unit,
-                kind: InstKind::DestWrite {
-                    dest: dest_v,
-                    field_offset: 0,
-                    value: ret_val,
-                },
-                span,
-                origin: Provenance::new(PassTag::Dps, "write large struct directly to caller slot"),
-            });
+
+            if let Some(plan) = alloc_plan {
+                f.blocks[bidx].insts.remove(plan.alloc_idx);
+                f.blocks[bidx].insts.push(MirInst {
+                    result: Some(dest_v),
+                    ty: orig_ret.clone(),
+                    kind: InstKind::LoadLocal(dest_slot),
+                    span: plan.span,
+                    origin: Provenance::new(PassTag::Dps, "load DPS destination pointer"),
+                });
+                for (fname, fidx, fv) in plan.fields {
+                    f.blocks[bidx].insts.push(MirInst {
+                        result: None,
+                        ty: Ty::Unit,
+                        kind: InstKind::DestWrite {
+                            dest: dest_v,
+                            field_offset: u32::try_from(fidx + 1).unwrap_or(1),
+                            value: fv,
+                        },
+                        span: plan.span,
+                        origin: Provenance::new(
+                            PassTag::Dps,
+                            format!("write DPS field `{fname}` directly to caller slot"),
+                        ),
+                    });
+                }
+            } else {
+                f.blocks[bidx].insts.push(MirInst {
+                    result: Some(dest_v),
+                    ty: orig_ret.clone(),
+                    kind: InstKind::LoadLocal(dest_slot),
+                    span: fallback_span,
+                    origin: Provenance::new(PassTag::Dps, "load DPS destination pointer"),
+                });
+                f.blocks[bidx].insts.push(MirInst {
+                    result: None,
+                    ty: Ty::Unit,
+                    kind: InstKind::DestWrite {
+                        dest: dest_v,
+                        field_offset: 0,
+                        value: ret_val,
+                    },
+                    span: fallback_span,
+                    origin: Provenance::new(
+                        PassTag::Dps,
+                        "write large struct directly to caller slot",
+                    ),
+                });
+            }
             f.blocks[bidx].term = Terminator::Return(None);
             did_rewrite = true;
         }
@@ -331,6 +415,92 @@ fn apply_dps_callee(f: &mut MirFn) -> Option<Ty> {
         f.locals.pop();
         None
     }
+}
+
+fn count_value_uses(f: &MirFn, target: ValueId) -> usize {
+    let mut count = 0usize;
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            count += match &inst.kind {
+                InstKind::ConstInt(_)
+                | InstKind::ConstFloat(_)
+                | InstKind::ConstBool(_)
+                | InstKind::ConstStr(_)
+                | InstKind::ConstUnit
+                | InstKind::LoadLocal(_)
+                | InstKind::DestSlot { .. }
+                | InstKind::LexicalHandlerPop { .. } => 0,
+                InstKind::Copy(v)
+                | InstKind::StoreLocal(_, v)
+                | InstKind::Unary { val: v, .. }
+                | InstKind::FieldProj { base: v, .. }
+                | InstKind::DestFieldAddr { base: v, .. }
+                | InstKind::DestLoad(v)
+                | InstKind::Reset { scrutinee: v, .. }
+                | InstKind::MakeDynObject { value: v, .. }
+                | InstKind::RcIncLocal(v)
+                | InstKind::RcDecLocal(v)
+                | InstKind::RcIncAtomic(v)
+                | InstKind::RcDecAtomic(v)
+                | InstKind::CowEnsureUnique { container: v }
+                | InstKind::DetachIfShared { value: v }
+                | InstKind::ArenaViewEnter { arena: v }
+                | InstKind::ArenaViewExit { view: v }
+                | InstKind::LexicalHandlerPush { value: v, .. } => usize::from(*v == target),
+                InstKind::Binary { lhs: a, rhs: b, .. }
+                | InstKind::IndexProj {
+                    base: a, index: b, ..
+                }
+                | InstKind::DestWrite {
+                    dest: a, value: b, ..
+                }
+                | InstKind::BoundsCheck {
+                    container: a,
+                    index: b,
+                } => usize::from(*a == target) + usize::from(*b == target),
+                InstKind::DisjointIndexCheck {
+                    container,
+                    idx_a,
+                    idx_b,
+                } => {
+                    usize::from(*container == target)
+                        + usize::from(*idx_a == target)
+                        + usize::from(*idx_b == target)
+                }
+                InstKind::AllocStruct { fields, .. } => {
+                    fields.iter().filter(|(_, v)| *v == target).count()
+                }
+                InstKind::AllocEnum { fields, .. }
+                | InstKind::MakeClosure {
+                    captures: fields, ..
+                } => fields.iter().filter(|&&v| v == target).count(),
+                InstKind::Reuse { token, fields, .. } => {
+                    usize::from(*token == target) + fields.iter().filter(|&&v| v == target).count()
+                }
+                InstKind::CallDirect { args, .. } => {
+                    args.iter().filter(|(_, v)| *v == target).count()
+                }
+                InstKind::CallDynTrait { receiver, args, .. } => {
+                    usize::from(*receiver == target)
+                        + args.iter().filter(|(_, v)| *v == target).count()
+                }
+            };
+        }
+        match &bb.term {
+            Terminator::Return(Some(v))
+            | Terminator::Branch { cond: v, .. }
+            | Terminator::SwitchTag { scrutinee: v, .. } => {
+                if *v == target {
+                    count += 1;
+                }
+            }
+            Terminator::Goto { args, .. } => {
+                count += args.iter().filter(|&&v| v == target).count();
+            }
+            Terminator::Return(None) | Terminator::DeferEdge { .. } | Terminator::Unreachable => {}
+        }
+    }
+    count
 }
 
 fn rewrite_dps_call_sites(f: &mut MirFn, dps_callees: &FxHashMap<String, Ty>) {

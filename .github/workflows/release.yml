@@ -47,9 +47,12 @@ jobs:
           python3 -m pip install --upgrade pip pytest numpy
 
       - name: Run M1-M5 formatting, clippy, workspace tests, fuzzers, and interop
+        env:
+          KOLV_LSP_BIN: ${{ github.workspace }}/target/release/kolv
         run: |
           cargo fmt --check
           cargo clippy --workspace --all-targets -- -D warnings
+          cargo build --release -p kolv-cli
           cargo test --workspace
           cargo test --test m1_stress --test abi_compat --test lsp_e2e --test pedagogy --test fuzz_parser --test fuzz_typecheck --test diff_backends
           cargo run --release -p kolv-cli -- learn verify-all
@@ -171,8 +174,11 @@ jobs:
           mkdir -p dist
           VERSION="${GITHUB_REF_NAME:-v1.0.0}"
           cp README.md editors/vscode/README.md
+          cp LICENSE-MIT editors/vscode/LICENSE.md
           cd editors/vscode
-          npx --yes @vscode/vsce package --no-dependencies --allow-missing-repository --out "../../dist/kolv-vscode-${VERSION}.vsix"
+          npm install --no-audit --no-fund
+          npm run build
+          npx --yes @vscode/vsce package --no-dependencies --out "../../dist/kolv-vscode-${VERSION}.vsix" < /dev/null
       - uses: actions/upload-artifact@v4
         with:
           name: kolv-vscode-extension

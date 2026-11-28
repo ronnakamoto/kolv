@@ -357,7 +357,11 @@ mod tests {
 
         let meta_stats = res.stats.get_fn("make_meta").expect("make_meta");
         assert!(meta_stats.uses_dps, "struct > 16B should lower via DPS");
-        assert!(meta_stats.dps_writes >= 1);
+        assert_eq!(
+            meta_stats.fresh_allocs, 0,
+            "DPS struct return should not heap-allocate"
+        );
+        assert_eq!(meta_stats.dps_writes, 3);
 
         // Monomorphized specialization replaces generic template cleanly.
         assert!(

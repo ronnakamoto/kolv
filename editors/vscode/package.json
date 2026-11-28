@@ -5,6 +5,10 @@
   "version": "1.0.0",
   "publisher": "kolv-lang",
   "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ronnakamoto/kolv.git"
+  },
   "engines": {
     "vscode": "^1.85.0"
   },
