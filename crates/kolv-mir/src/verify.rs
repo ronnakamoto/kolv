@@ -208,7 +208,50 @@ fn verify_terminator(
     }
 }
 
-fn compute_dominators(f: &MirFn, preds: &[Vec<BlockId>]) -> Vec<FxHashSet<BlockId>> {
+pub(crate) fn compute_preds(f: &MirFn) -> Vec<Vec<BlockId>> {
+    let n = f.blocks.len();
+    let mut preds = vec![Vec::new(); n];
+    for bb in &f.blocks {
+        let bid = bb.id;
+        let mut push_edge = |target: BlockId| {
+            if (target.0 as usize) < n {
+                preds[target.0 as usize].push(bid);
+            }
+        };
+        match &bb.term {
+            Terminator::Return(_) | Terminator::Unreachable => {}
+            Terminator::Goto { target, .. } => push_edge(*target),
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                push_edge(*then_bb);
+                push_edge(*else_bb);
+            }
+            Terminator::SwitchTag {
+                arms, default_bb, ..
+            } => {
+                for (_, abb) in arms {
+                    push_edge(*abb);
+                }
+                if let Some(dbb) = default_bb {
+                    push_edge(*dbb);
+                }
+            }
+            Terminator::DeferEdge {
+                body_bb,
+                cleanup_bb,
+                resume_bb,
+            } => {
+                push_edge(*body_bb);
+                push_edge(*cleanup_bb);
+                push_edge(*resume_bb);
+            }
+        }
+    }
+    preds
+}
+
+pub(crate) fn compute_dominators(f: &MirFn, preds: &[Vec<BlockId>]) -> Vec<FxHashSet<BlockId>> {
     let n = f.blocks.len();
     let all_blocks: FxHashSet<BlockId> = f.blocks.iter().map(|b| b.id).collect();
     let mut doms: Vec<FxHashSet<BlockId>> = vec![all_blocks; n];

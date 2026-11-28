@@ -94,6 +94,7 @@ pub fn emit_llvm_ir(
         mir.functions.iter().map(|f| (f.name.as_str(), f)).collect();
 
     let mut used_syms: FxHashSet<RuntimeSym> = FxHashSet::default();
+    let mut needed_drops: FxHashSet<String> = FxHashSet::default();
     let mut bodies = String::new();
     let mut md_state = MdState {
         next_id: 5,
@@ -107,11 +108,19 @@ pub fn emit_llvm_ir(
             &layouts,
             &local_fns,
             &mut used_syms,
+            &mut needed_drops,
             &mut md_state,
             &mut bodies,
         )?;
         bodies.push('\n');
     }
+    emit_all_llvm_drop_helpers(
+        mir,
+        &layouts,
+        &mut needed_drops,
+        &mut used_syms,
+        &mut bodies,
+    );
 
     let mut header = String::new();
     let _ = writeln!(header, "source_filename = \"{module_name}\"");
@@ -210,12 +219,14 @@ fn collect_hoistable_slice_params(f: &MirFn) -> Vec<(usize, LocalSlot, ParamOwne
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_fn(
     f: &MirFn,
     mir: &MirModule,
     layouts: &ModuleLayouts,
     local_fns: &FxHashMap<&str, &MirFn>,
     used_syms: &mut FxHashSet<RuntimeSym>,
+    needed_drops: &mut FxHashSet<String>,
     md_state: &mut MdState,
     out: &mut String,
 ) -> Result<(), LlvmCodegenError> {
@@ -239,7 +250,16 @@ fn emit_fn(
     );
     let _ = writeln!(out, "fn_entry:");
 
-    let mut emitter = FnEmitter::new(f, mir, layouts, local_fns, used_syms, md_state, out);
+    let mut emitter = FnEmitter::new(
+        f,
+        mir,
+        layouts,
+        local_fns,
+        used_syms,
+        needed_drops,
+        md_state,
+        out,
+    );
     emitter.emit_entry_allocas();
     for bid in compute_rpo(f) {
         emitter.emit_block(&f.blocks[bid.0 as usize])?;
@@ -254,6 +274,7 @@ struct FnEmitter<'a> {
     layouts: &'a ModuleLayouts,
     local_fns: &'a FxHashMap<&'a str, &'a MirFn>,
     used_syms: &'a mut FxHashSet<RuntimeSym>,
+    needed_drops: &'a mut FxHashSet<String>,
     md_state: &'a mut MdState,
     out: &'a mut String,
     local_ptrs: FxHashMap<LocalSlot, (String, LlvmTy)>,
@@ -268,12 +289,14 @@ struct FnEmitter<'a> {
 }
 
 impl<'a> FnEmitter<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         f: &'a MirFn,
         mir: &'a MirModule,
         layouts: &'a ModuleLayouts,
         local_fns: &'a FxHashMap<&'a str, &'a MirFn>,
         used_syms: &'a mut FxHashSet<RuntimeSym>,
+        needed_drops: &'a mut FxHashSet<String>,
         md_state: &'a mut MdState,
         out: &'a mut String,
     ) -> Self {
@@ -283,6 +306,7 @@ impl<'a> FnEmitter<'a> {
             layouts,
             local_fns,
             used_syms,
+            needed_drops,
             md_state,
             out,
             local_ptrs: FxHashMap::default(),
@@ -1371,6 +1395,18 @@ impl<'a> FnEmitter<'a> {
         let (v, vt) = self.val(vid)?;
         let ptr = self.coerce(v, vt, LlvmTy::Ptr);
         let ty = self.f.value_ty(vid);
+        if let Some(sname) = ty_head_name(ty)
+            && (self.layouts.is_struct_ty(ty) || self.layouts.is_enum_ty(ty))
+            && ty_needs_drop_helper(sname, self.mir)
+        {
+            self.needed_drops.insert(sname.to_owned());
+            let _ = writeln!(
+                self.out,
+                "  call void @{}(ptr {ptr})",
+                drop_symbol_name(sname)
+            );
+            return Ok(());
+        }
         let lk = local_kind_of(ty, &self.mir.structs);
         self.used_syms.insert(RuntimeSym::KolvRcDecLocal);
         let drop_now = self.fresh_tmp();
@@ -1882,4 +1918,232 @@ fn fnv1a_64(name: &str) -> i64 {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     hash.cast_signed()
+}
+
+fn drop_symbol_name(ty_name: &str) -> String {
+    let sanitized: String = ty_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("__kolv_drop_{sanitized}")
+}
+
+fn ty_has_type_param(ty: &Ty) -> bool {
+    match ty {
+        Ty::Param(_) | Ty::Infer(_) | Ty::Error => true,
+        Ty::Named { args, .. } => args.iter().any(ty_has_type_param),
+        Ty::Tuple(elems) => elems.iter().any(ty_has_type_param),
+        Ty::Fn { params, ret, .. } => {
+            params.iter().any(|(_, p)| ty_has_type_param(p)) || ty_has_type_param(ret)
+        }
+        _ => false,
+    }
+}
+
+fn field_needs_drop(ty: &Ty, mir: &MirModule) -> bool {
+    !ty_has_type_param(ty)
+        && matches!(
+            local_kind_of(ty, &mir.structs),
+            LocalKind::BoxedAcyclic | LocalKind::CowContainer | LocalKind::SharedAtomic
+        )
+}
+
+fn ty_needs_drop_helper(ty_name: &str, mir: &MirModule) -> bool {
+    if let Some(fields) = mir.structs.get(ty_name) {
+        return fields.iter().any(|(_, fty)| field_needs_drop(fty, mir));
+    }
+    if let Some(variants) = mir.enums.get(ty_name) {
+        return variants
+            .iter()
+            .any(|(_, ftys)| ftys.iter().any(|fty| field_needs_drop(fty, mir)));
+    }
+    false
+}
+
+fn emit_all_llvm_drop_helpers(
+    mir: &MirModule,
+    layouts: &ModuleLayouts,
+    needed_drops: &mut FxHashSet<String>,
+    used_syms: &mut FxHashSet<RuntimeSym>,
+    out: &mut String,
+) {
+    let mut emitted = FxHashSet::default();
+    while !needed_drops.is_empty() {
+        let mut batch: Vec<String> = needed_drops.drain().collect();
+        batch.sort();
+        for name in batch {
+            if emitted.insert(name.clone()) {
+                emit_llvm_drop_helper(&name, mir, layouts, needed_drops, used_syms, out);
+                out.push('\n');
+            }
+        }
+    }
+}
+
+fn emit_llvm_drop_helper(
+    name: &str,
+    mir: &MirModule,
+    layouts: &ModuleLayouts,
+    needed_drops: &mut FxHashSet<String>,
+    used_syms: &mut FxHashSet<RuntimeSym>,
+    out: &mut String,
+) {
+    used_syms.insert(RuntimeSym::KolvRcDecLocal);
+    used_syms.insert(RuntimeSym::KolvFree);
+    let sym = drop_symbol_name(name);
+    let _ = writeln!(out, "define internal void @{sym}(ptr %p) {{");
+    let _ = writeln!(out, "entry:");
+    let _ = writeln!(out, "  %is_null = icmp eq ptr %p, null");
+    let _ = writeln!(out, "  br i1 %is_null, label %done, label %check_rc");
+    let _ = writeln!(out, "check_rc:");
+    let _ = writeln!(out, "  %drop_now = call i1 @kolv_rc_dec_local(ptr %p)");
+    let _ = writeln!(out, "  br i1 %drop_now, label %drop_body, label %done");
+    let _ = writeln!(out, "drop_body:");
+
+    let mut seq = 0usize;
+    if let Some(fields) = mir.structs.get(name) {
+        for (idx, (_, fty)) in fields.iter().enumerate() {
+            if field_needs_drop(fty, mir) {
+                let off = 8 + idx * 8;
+                emit_llvm_field_drop(
+                    fty,
+                    off,
+                    mir,
+                    layouts,
+                    needed_drops,
+                    used_syms,
+                    out,
+                    &mut seq,
+                );
+            }
+        }
+        let bytes = 8 + fields.len() * 8;
+        let _ = writeln!(out, "  br label %free_self");
+        let _ = writeln!(out, "free_self:");
+        let _ = writeln!(out, "  call void @kolv_free(ptr %p, i64 {bytes}, i64 8)");
+    } else if let Some(variants) = mir.enums.get(name) {
+        let mut arm_blocks = Vec::new();
+        for (vname, ftys) in variants {
+            if ftys.iter().any(|fty| field_needs_drop(fty, mir)) {
+                let tag = layouts.enum_tag(name, vname);
+                arm_blocks.push((tag, format!("arm_{tag}"), ftys));
+            }
+        }
+        let _ = writeln!(out, "  %tp = getelementptr inbounds i8, ptr %p, i64 8");
+        let _ = writeln!(out, "  %tag = load i64, ptr %tp, align 8");
+        let _ = write!(out, "  switch i64 %tag, label %free_self [");
+        for (tag, lbl, _) in &arm_blocks {
+            let _ = write!(out, " i64 {tag}, label %{lbl}");
+        }
+        let _ = writeln!(out, " ]");
+        for (_, lbl, ftys) in arm_blocks {
+            let _ = writeln!(out, "{lbl}:");
+            for (fidx, fty) in ftys.iter().enumerate() {
+                if field_needs_drop(fty, mir) {
+                    let off = 16 + fidx * 8;
+                    emit_llvm_field_drop(
+                        fty,
+                        off,
+                        mir,
+                        layouts,
+                        needed_drops,
+                        used_syms,
+                        out,
+                        &mut seq,
+                    );
+                }
+            }
+            let _ = writeln!(out, "  br label %free_self");
+        }
+        let cell_size = layouts.enum_cell_size(name);
+        let _ = writeln!(out, "free_self:");
+        let _ = writeln!(
+            out,
+            "  call void @kolv_free(ptr %p, i64 {cell_size}, i64 8)"
+        );
+    } else {
+        let _ = writeln!(out, "  br label %free_self");
+        let _ = writeln!(out, "free_self:");
+    }
+
+    let _ = writeln!(out, "  br label %done");
+    let _ = writeln!(out, "done:");
+    let _ = writeln!(out, "  ret void");
+    let _ = writeln!(out, "}}");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_llvm_field_drop(
+    fty: &Ty,
+    off: usize,
+    mir: &MirModule,
+    layouts: &ModuleLayouts,
+    needed_drops: &mut FxHashSet<String>,
+    used_syms: &mut FxHashSet<RuntimeSym>,
+    out: &mut String,
+    seq: &mut usize,
+) {
+    let id = *seq;
+    *seq += 1;
+    let _ = writeln!(
+        out,
+        "  %fp_{id} = getelementptr inbounds i8, ptr %p, i64 {off}"
+    );
+    let _ = writeln!(out, "  %c_{id} = load ptr, ptr %fp_{id}, align 8");
+
+    if let Some(child_name) = ty_head_name(fty)
+        && (layouts.is_struct_ty(fty) || layouts.is_enum_ty(fty))
+        && ty_needs_drop_helper(child_name, mir)
+    {
+        needed_drops.insert(child_name.to_owned());
+        let _ = writeln!(
+            out,
+            "  call void @{}(ptr %c_{id})",
+            drop_symbol_name(child_name)
+        );
+        return;
+    }
+
+    let lk = local_kind_of(fty, &mir.structs);
+    if lk == LocalKind::CowContainer {
+        used_syms.insert(RuntimeSym::KolvRcDecLocal);
+        used_syms.insert(RuntimeSym::KolvCowFree);
+        let _ = writeln!(out, "  %dn_{id} = call i1 @kolv_rc_dec_local(ptr %c_{id})");
+        let _ = writeln!(out, "  br i1 %dn_{id}, label %fc_{id}, label %cc_{id}");
+        let _ = writeln!(out, "fc_{id}:");
+        let _ = writeln!(out, "  call void @kolv_cow_free(ptr %c_{id}, i64 8, i64 8)");
+        let _ = writeln!(out, "  br label %cc_{id}");
+        let _ = writeln!(out, "cc_{id}:");
+    } else if lk == LocalKind::SharedAtomic {
+        used_syms.insert(RuntimeSym::KolvRcDecAtomic);
+        let _ = writeln!(out, "  %dn_{id} = call i1 @kolv_rc_dec_atomic(ptr %c_{id})");
+    } else if let Some(child_name) = ty_head_name(fty)
+        && (layouts.is_struct_ty(fty) || layouts.is_enum_ty(fty))
+    {
+        used_syms.insert(RuntimeSym::KolvRcDecLocal);
+        used_syms.insert(RuntimeSym::KolvFree);
+        let bytes = if layouts.is_struct_ty(fty) {
+            8 + layouts.struct_field_count(child_name) * 8
+        } else {
+            layouts.enum_cell_size(child_name)
+        };
+        let _ = writeln!(out, "  %dn_{id} = call i1 @kolv_rc_dec_local(ptr %c_{id})");
+        let _ = writeln!(out, "  br i1 %dn_{id}, label %fc_{id}, label %cc_{id}");
+        let _ = writeln!(out, "fc_{id}:");
+        let _ = writeln!(
+            out,
+            "  call void @kolv_free(ptr %c_{id}, i64 {bytes}, i64 8)"
+        );
+        let _ = writeln!(out, "  br label %cc_{id}");
+        let _ = writeln!(out, "cc_{id}:");
+    } else {
+        used_syms.insert(RuntimeSym::KolvRcDecLocal);
+        let _ = writeln!(out, "  %dn_{id} = call i1 @kolv_rc_dec_local(ptr %c_{id})");
+    }
 }

@@ -26,6 +26,12 @@ use crate::abi::{
 
 const IMMORTAL_HEADER_BITS: i64 = (3_u64 << 62 | 1).cast_signed();
 
+#[derive(Default)]
+struct DropHelpersState {
+    drop_fns: FxHashMap<String, FuncId>,
+    pending_drops: Vec<String>,
+}
+
 #[derive(Debug)]
 enum ClifIntrinsic {
     NotIntrinsic,
@@ -53,6 +59,7 @@ pub fn lower_mir_module<M: Module>(
     let str_ids = emit_string_globals(module, &mir.strings)?;
 
     let mut runtime_syms = FxHashMap::default();
+    let mut drop_state = DropHelpersState::default();
     let mut fn_ctx = FunctionBuilderContext::new();
     let mut clif_out = String::new();
 
@@ -71,6 +78,7 @@ pub fn lower_mir_module<M: Module>(
             &local_fns,
             &str_ids,
             &mut runtime_syms,
+            &mut drop_state,
             &mut ctx,
             &mut fn_ctx,
             call_conv,
@@ -84,6 +92,33 @@ pub fn lower_mir_module<M: Module>(
         if capture_clif {
             use std::fmt::Write as _;
             let _ = writeln!(clif_out, "{}", ctx.func.display());
+        }
+        module.define_function(fid, &mut ctx)?;
+    }
+
+    while let Some(sname) = drop_state.pending_drops.pop() {
+        let Some(&fid) = drop_state.drop_fns.get(&sname) else {
+            continue;
+        };
+        let mut ctx = module.make_context();
+        define_clif_drop_helper(
+            module,
+            mir,
+            &layouts,
+            &sname,
+            &mut runtime_syms,
+            &mut drop_state,
+            &mut ctx,
+            &mut fn_ctx,
+            call_conv,
+            ptr_ty,
+            frontend_config,
+        )?;
+        if let Err(errs) = verify_function(&ctx.func, module.isa()) {
+            return Err(CodegenError::Verify(format!(
+                "{}: {errs}",
+                drop_symbol_name(&sname)
+            )));
         }
         module.define_function(fid, &mut ctx)?;
     }
@@ -125,6 +160,7 @@ fn lower_one_fn<M: Module>(
     local_fns: &FxHashMap<String, FuncId>,
     str_ids: &[DataId],
     runtime_syms: &mut FxHashMap<RuntimeSym, FuncId>,
+    drop_state: &mut DropHelpersState,
     ctx: &mut Context,
     fn_ctx: &mut FunctionBuilderContext,
     call_conv: CallConv,
@@ -180,6 +216,7 @@ fn lower_one_fn<M: Module>(
         local_fns,
         str_ids,
         runtime_syms,
+        drop_state,
         builder: &mut builder,
         block_map: &block_map,
         local_slots,
@@ -281,6 +318,7 @@ struct FnLowerer<'a, 'b, M: Module> {
     local_fns: &'a FxHashMap<String, FuncId>,
     str_ids: &'a [DataId],
     runtime_syms: &'a mut FxHashMap<RuntimeSym, FuncId>,
+    drop_state: &'a mut DropHelpersState,
     builder: &'a mut FunctionBuilder<'b>,
     block_map: &'a [cranelift_codegen::ir::Block],
     local_slots: FxHashMap<kolv_mir::LocalSlot, StackSlot>,
@@ -920,6 +958,21 @@ impl<M: Module> FnLowerer<'_, '_, M> {
     fn lower_rc_dec_local(&mut self, val_id: ValueId) -> Result<(), CodegenError> {
         let ptr = self.val(val_id)?;
         let ty = self.mir_fn.value_ty(val_id);
+        if let Some(sname) = ty_head_name(ty)
+            && (self.layouts.is_struct_ty(ty) || self.mir.enums.contains_key(sname))
+            && ty_needs_drop_helper(sname, self.mir)
+        {
+            let fid = get_or_declare_drop_helper(
+                self.module,
+                self.drop_state,
+                self.call_conv,
+                self.ptr_ty,
+                sname,
+            )?;
+            let fref = self.module.declare_func_in_func(fid, self.builder.func);
+            self.builder.ins().call(fref, &[ptr]);
+            return Ok(());
+        }
         let lk = local_kind_of(ty, &self.mir.structs);
         let Some(drop_now) = self.call_runtime(RuntimeSym::KolvRcDecLocal, &[ptr])? else {
             return Ok(());
@@ -1347,4 +1400,331 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         }
         Ok(())
     }
+}
+
+fn drop_symbol_name(ty_name: &str) -> String {
+    let sanitized: String = ty_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("__kolv_drop_{sanitized}")
+}
+
+fn ty_has_type_param(ty: &Ty) -> bool {
+    match ty {
+        Ty::Param(_) | Ty::Infer(_) | Ty::Error => true,
+        Ty::Named { args, .. } => args.iter().any(ty_has_type_param),
+        Ty::Tuple(elems) => elems.iter().any(ty_has_type_param),
+        Ty::Fn { params, ret, .. } => {
+            params.iter().any(|(_, p)| ty_has_type_param(p)) || ty_has_type_param(ret)
+        }
+        _ => false,
+    }
+}
+
+fn field_needs_drop(ty: &Ty, mir: &MirModule) -> bool {
+    !ty_has_type_param(ty)
+        && matches!(
+            local_kind_of(ty, &mir.structs),
+            LocalKind::BoxedAcyclic | LocalKind::CowContainer | LocalKind::SharedAtomic
+        )
+}
+
+fn ty_needs_drop_helper(ty_name: &str, mir: &MirModule) -> bool {
+    if let Some(fields) = mir.structs.get(ty_name) {
+        return fields.iter().any(|(_, fty)| field_needs_drop(fty, mir));
+    }
+    if let Some(variants) = mir.enums.get(ty_name) {
+        return variants
+            .iter()
+            .any(|(_, ftys)| ftys.iter().any(|fty| field_needs_drop(fty, mir)));
+    }
+    false
+}
+
+fn get_or_declare_drop_helper<M: Module>(
+    module: &mut M,
+    drop_state: &mut DropHelpersState,
+    call_conv: CallConv,
+    ptr_ty: Type,
+    sname: &str,
+) -> Result<FuncId, CodegenError> {
+    if let Some(&fid) = drop_state.drop_fns.get(sname) {
+        return Ok(fid);
+    }
+    let mut sig = cranelift_codegen::ir::Signature::new(call_conv);
+    sig.params
+        .push(cranelift_codegen::ir::AbiParam::new(ptr_ty));
+    let sym = drop_symbol_name(sname);
+    let fid = module.declare_function(&sym, Linkage::Local, &sig)?;
+    drop_state.drop_fns.insert(sname.to_owned(), fid);
+    drop_state.pending_drops.push(sname.to_owned());
+    Ok(fid)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn define_clif_drop_helper<M: Module>(
+    module: &mut M,
+    mir: &MirModule,
+    layouts: &ModuleLayouts,
+    sname: &str,
+    runtime_syms: &mut FxHashMap<RuntimeSym, FuncId>,
+    drop_state: &mut DropHelpersState,
+    ctx: &mut Context,
+    fn_ctx: &mut FunctionBuilderContext,
+    call_conv: CallConv,
+    ptr_ty: Type,
+    frontend_config: TargetFrontendConfig,
+) -> Result<(), CodegenError> {
+    ctx.func.signature = cranelift_codegen::ir::Signature::new(call_conv);
+    ctx.func
+        .signature
+        .params
+        .push(cranelift_codegen::ir::AbiParam::new(ptr_ty));
+
+    let mut builder = FunctionBuilder::new(&mut ctx.func, fn_ctx);
+    let entry_bb = builder.create_block();
+    let check_rc_bb = builder.create_block();
+    let drop_body_bb = builder.create_block();
+    let free_self_bb = builder.create_block();
+    let done_bb = builder.create_block();
+
+    builder.append_block_params_for_function_params(entry_bb);
+    builder.switch_to_block(entry_bb);
+    let p = builder.block_params(entry_bb)[0];
+    let is_null = builder.ins().icmp_imm_s(IntCC::Equal, p, 0);
+    builder.ins().brif(is_null, done_bb, &[], check_rc_bb, &[]);
+
+    builder.switch_to_block(check_rc_bb);
+    let dec_fid = declare_runtime_sym(
+        module,
+        runtime_syms,
+        RuntimeSym::KolvRcDecLocal,
+        call_conv,
+        ptr_ty,
+    )?;
+    let dec_fref = module.declare_func_in_func(dec_fid, builder.func);
+    let dec_call = builder.ins().call(dec_fref, &[p]);
+    let drop_now = builder.inst_results(dec_call)[0];
+    let cond = builder.ins().icmp_imm_s(IntCC::NotEqual, drop_now, 0);
+    builder.ins().brif(cond, drop_body_bb, &[], done_bb, &[]);
+
+    builder.switch_to_block(drop_body_bb);
+    let self_bytes = emit_clif_drop_body(
+        module,
+        mir,
+        layouts,
+        sname,
+        p,
+        free_self_bb,
+        runtime_syms,
+        drop_state,
+        &mut builder,
+        call_conv,
+        ptr_ty,
+    )?;
+
+    builder.switch_to_block(free_self_bb);
+    let free_fid = declare_runtime_sym(
+        module,
+        runtime_syms,
+        RuntimeSym::KolvFree,
+        call_conv,
+        ptr_ty,
+    )?;
+    let free_fref = module.declare_func_in_func(free_fid, builder.func);
+    let sz = builder
+        .ins()
+        .iconst(ptr_ty, i64::try_from(self_bytes).unwrap_or(16));
+    let al = builder.ins().iconst(ptr_ty, 8);
+    builder.ins().call(free_fref, &[p, sz, al]);
+    builder.ins().jump(done_bb, &[]);
+
+    builder.switch_to_block(done_bb);
+    builder.ins().return_(&[]);
+    builder.seal_all_blocks();
+    builder.finalize(frontend_config);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_clif_drop_body<M: Module>(
+    module: &mut M,
+    mir: &MirModule,
+    layouts: &ModuleLayouts,
+    sname: &str,
+    p: Value,
+    free_self_bb: cranelift_codegen::ir::Block,
+    runtime_syms: &mut FxHashMap<RuntimeSym, FuncId>,
+    drop_state: &mut DropHelpersState,
+    builder: &mut FunctionBuilder<'_>,
+    call_conv: CallConv,
+    ptr_ty: Type,
+) -> Result<usize, CodegenError> {
+    if let Some(fields) = mir.structs.get(sname) {
+        for (idx, (_, fty)) in fields.iter().enumerate() {
+            if field_needs_drop(fty, mir) {
+                let off = 8 + i32::try_from(idx).unwrap_or(0) * 8;
+                let child = builder.ins().load(ptr_ty, MemFlagsData::new(), p, off);
+                emit_clif_field_drop(
+                    module,
+                    mir,
+                    layouts,
+                    fty,
+                    child,
+                    runtime_syms,
+                    drop_state,
+                    builder,
+                    call_conv,
+                    ptr_ty,
+                )?;
+            }
+        }
+        builder.ins().jump(free_self_bb, &[]);
+        return Ok(8 + fields.len() * 8);
+    }
+
+    if let Some(variants) = mir.enums.get(sname) {
+        let tag = builder.ins().load(ptr_ty, MemFlagsData::new(), p, 8);
+        for (vname, ftys) in variants {
+            if !ftys.iter().any(|fty| field_needs_drop(fty, mir)) {
+                continue;
+            }
+            let expected = layouts.enum_tag(sname, vname);
+            let matched = builder.ins().icmp_imm_s(IntCC::Equal, tag, expected);
+            let arm_bb = builder.create_block();
+            let next_bb = builder.create_block();
+            builder.ins().brif(matched, arm_bb, &[], next_bb, &[]);
+
+            builder.switch_to_block(arm_bb);
+            for (fidx, fty) in ftys.iter().enumerate() {
+                if field_needs_drop(fty, mir) {
+                    let off = 16 + i32::try_from(fidx).unwrap_or(0) * 8;
+                    let child = builder.ins().load(ptr_ty, MemFlagsData::new(), p, off);
+                    emit_clif_field_drop(
+                        module,
+                        mir,
+                        layouts,
+                        fty,
+                        child,
+                        runtime_syms,
+                        drop_state,
+                        builder,
+                        call_conv,
+                        ptr_ty,
+                    )?;
+                }
+            }
+            builder.ins().jump(free_self_bb, &[]);
+            builder.switch_to_block(next_bb);
+        }
+        builder.ins().jump(free_self_bb, &[]);
+        return Ok(layouts.enum_cell_size(sname));
+    }
+
+    builder.ins().jump(free_self_bb, &[]);
+    Ok(16)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_clif_field_drop<M: Module>(
+    module: &mut M,
+    mir: &MirModule,
+    layouts: &ModuleLayouts,
+    fty: &Ty,
+    child: Value,
+    runtime_syms: &mut FxHashMap<RuntimeSym, FuncId>,
+    drop_state: &mut DropHelpersState,
+    builder: &mut FunctionBuilder<'_>,
+    call_conv: CallConv,
+    ptr_ty: Type,
+) -> Result<(), CodegenError> {
+    if let Some(child_name) = ty_head_name(fty)
+        && (layouts.is_struct_ty(fty) || mir.enums.contains_key(child_name))
+        && ty_needs_drop_helper(child_name, mir)
+    {
+        let fid = get_or_declare_drop_helper(module, drop_state, call_conv, ptr_ty, child_name)?;
+        let fref = module.declare_func_in_func(fid, builder.func);
+        builder.ins().call(fref, &[child]);
+        return Ok(());
+    }
+
+    let lk = local_kind_of(fty, &mir.structs);
+    if lk == LocalKind::SharedAtomic {
+        let fid = declare_runtime_sym(
+            module,
+            runtime_syms,
+            RuntimeSym::KolvRcDecAtomic,
+            call_conv,
+            ptr_ty,
+        )?;
+        let fref = module.declare_func_in_func(fid, builder.func);
+        builder.ins().call(fref, &[child]);
+        return Ok(());
+    }
+
+    let dec_fid = declare_runtime_sym(
+        module,
+        runtime_syms,
+        RuntimeSym::KolvRcDecLocal,
+        call_conv,
+        ptr_ty,
+    )?;
+    let dec_fref = module.declare_func_in_func(dec_fid, builder.func);
+    let dec_call = builder.ins().call(dec_fref, &[child]);
+    let drop_now = builder.inst_results(dec_call)[0];
+    if lk == LocalKind::CowContainer {
+        let cond = builder.ins().icmp_imm_s(IntCC::NotEqual, drop_now, 0);
+        let free_bb = builder.create_block();
+        let cont_bb = builder.create_block();
+        builder.ins().brif(cond, free_bb, &[], cont_bb, &[]);
+        builder.switch_to_block(free_bb);
+        let cow_fid = declare_runtime_sym(
+            module,
+            runtime_syms,
+            RuntimeSym::KolvCowFree,
+            call_conv,
+            ptr_ty,
+        )?;
+        let cow_fref = module.declare_func_in_func(cow_fid, builder.func);
+        let eight = builder.ins().iconst(ptr_ty, 8);
+        builder.ins().call(cow_fref, &[child, eight, eight]);
+        builder.ins().jump(cont_bb, &[]);
+        builder.switch_to_block(cont_bb);
+    } else if let Some(child_name) = ty_head_name(fty)
+        && (layouts.is_struct_ty(fty) || mir.enums.contains_key(child_name))
+    {
+        let cond = builder.ins().icmp_imm_s(IntCC::NotEqual, drop_now, 0);
+        let free_bb = builder.create_block();
+        let cont_bb = builder.create_block();
+        builder.ins().brif(cond, free_bb, &[], cont_bb, &[]);
+        builder.switch_to_block(free_bb);
+        let free_fid = declare_runtime_sym(
+            module,
+            runtime_syms,
+            RuntimeSym::KolvFree,
+            call_conv,
+            ptr_ty,
+        )?;
+        let free_fref = module.declare_func_in_func(free_fid, builder.func);
+        let bytes = if layouts.is_struct_ty(fty) {
+            8 + layouts.struct_field_count(child_name) * 8
+        } else {
+            layouts.enum_cell_size(child_name)
+        };
+        let sz = builder
+            .ins()
+            .iconst(ptr_ty, i64::try_from(bytes).unwrap_or(16));
+        let al = builder.ins().iconst(ptr_ty, 8);
+        builder.ins().call(free_fref, &[child, sz, al]);
+        builder.ins().jump(cont_bb, &[]);
+        builder.switch_to_block(cont_bb);
+    }
+    Ok(())
 }

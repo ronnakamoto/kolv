@@ -472,4 +472,26 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn owned_tree_local_after_fip_take_emits_single_return_drop() {
+        let src = "enum Tree:\n    Leaf(Int)\n    Node(Tree, Tree)\n\n@fip\nfn mirror(take t: Tree) -> Tree:\n    match t:\n        Leaf(v) => Leaf(v)\n        Node(l, r) => Node(mirror(take r), mirror(take l))\n\nfn left_val(t: in Tree) -> Int:\n    match t:\n        Leaf(v) => v\n        Node(l, _r) => left_val(l)\n\nfn main() -> Int:\n    let t = Node(Node(Leaf(1), Leaf(2)), Node(Leaf(3), Leaf(4)))\n    let m = mirror(take t)\n    return left_val(m)\n";
+        let out = compile_mir_source(FileId(200), src);
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        verify_mir_module(&out.module).expect("valid MIR");
+
+        let main_fn = out
+            .module
+            .functions
+            .iter()
+            .find(|f| f.name == "main")
+            .expect("main fn");
+        let main_stats = out.stats.get_fn("main").expect("main stats");
+        assert_eq!(
+            main_stats.rc_dec_local,
+            1,
+            "expected exactly one scope drop for `m` (not consumed `t`):\n{}",
+            main_fn.dump()
+        );
+    }
 }

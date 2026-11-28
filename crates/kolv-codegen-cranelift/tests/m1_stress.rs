@@ -73,7 +73,9 @@ fn free_tree_iterative(root: *mut u8) -> usize {
 
 #[test]
 fn m1_stress_01_nested_cow_100k_zero_alloc_steady_state() {
-    let _guard = ALLOC_LOCK.lock().expect("lock");
+    let _guard = ALLOC_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let src = fs::read_to_string(workspace_root().join("tests/m1_stress/01_nested_cow.kolv"))
         .expect("read 01_nested_cow");
     let mir = compile_source_to_mir(FileId(101), &src).expect("compile 01");
@@ -108,7 +110,9 @@ fn m1_stress_01_nested_cow_100k_zero_alloc_steady_state() {
 
 #[test]
 fn m1_stress_02_arena_graph_50k_cyclic_traversal() {
-    let _guard = ALLOC_LOCK.lock().expect("lock");
+    let _guard = ALLOC_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let src = fs::read_to_string(workspace_root().join("tests/m1_stress/02_arena_graph.kolv"))
         .expect("read 02_arena_graph");
     let explain = explain_source("02_arena_graph.kolv", &src, Some("sum_arena_nodes"));
@@ -146,7 +150,9 @@ fn m1_stress_02_arena_graph_50k_cyclic_traversal() {
 
 #[test]
 fn m1_stress_03_fip_mirror_1m_nodes_under_200ms() {
-    let _guard = ALLOC_LOCK.lock().expect("lock");
+    let _guard = ALLOC_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let src = fs::read_to_string(workspace_root().join("tests/m1_stress/03_fip_mirror.kolv"))
         .expect("read 03_fip_mirror");
     let explain = explain_source("03_fip_mirror.kolv", &src, Some("mirror"));
@@ -193,6 +199,9 @@ fn m1_stress_03_fip_mirror_1m_nodes_under_200ms() {
 
 #[test]
 fn m1_stress_04_capsule_parallel_8_threads() {
+    let _guard = ALLOC_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let src = fs::read_to_string(workspace_root().join("tests/m1_stress/04_capsule_parallel.kolv"))
         .expect("read 04_capsule_parallel");
     let explain = explain_source("04_capsule_parallel.kolv", &src, None);

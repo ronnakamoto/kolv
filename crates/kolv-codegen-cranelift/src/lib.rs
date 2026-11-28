@@ -135,6 +135,21 @@ mod tests {
     }
 
     #[test]
+    fn jit_owned_tree_local_after_fip_take_frees_all_nodes() {
+        let _guard = RT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let src = "enum Tree:\n    Leaf(Int)\n    Node(Tree, Tree)\n\n@fip\nfn mirror(take t: Tree) -> Tree:\n    match t:\n        Leaf(v) => Leaf(v)\n        Node(l, r) => Node(mirror(take r), mirror(take l))\n\nfn left_val(t: in Tree) -> Int:\n    match t:\n        Leaf(v) => v\n        Node(l, _r) => left_val(l)\n\nfn main() -> Int:\n    let t = Node(Node(Leaf(11), Leaf(22)), Node(Leaf(33), Leaf(44)))\n    let m = mirror(take t)\n    return left_val(m)\n";
+        let mir = compile_source_to_mir(FileId(6), src).expect("mir");
+        let jit = JitEngine::compile(&mir).expect("jit");
+
+        kolv_rt_core::mem::kolv_reset_alloc_count();
+        assert_eq!(jit.call_i64_0("main").expect("main"), 44);
+        assert_eq!(kolv_alloc_count(), 7);
+        assert_eq!(kolv_rt_core::mem::kolv_free_count(), 7);
+    }
+
+    #[test]
     fn aot_emits_valid_object_and_clif_ir() {
         let src = "fn add_one(x: Int) -> Int:\n    return x + 1\n";
         let mir = compile_source_to_mir(FileId(5), src).expect("mir");

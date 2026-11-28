@@ -6,10 +6,10 @@ use kolv_types::Ty;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ir::{
-    BlockId, ExternalFnSummary, InstKind, LocalKind, MirBlock, MirFn, MirInst, MirModule,
-    ParamOwnership, PassTag, Provenance, Terminator, ValueId, local_kind_of,
+    BlockId, ExternalFnSummary, InstKind, LocalKind, LocalSlot, MirBlock, MirFn, MirInst,
+    MirModule, ParamOwnership, PassTag, Provenance, Terminator, ValueId, local_kind_of,
 };
-use crate::verify::{collect_inst_uses, collect_term_uses};
+use crate::verify::{collect_inst_uses, collect_term_uses, compute_dominators, compute_preds};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OwnershipState {
@@ -249,6 +249,253 @@ fn insert_perceus_rc(f: &mut MirFn, structs: &FxHashMap<String, Vec<(String, Ty)
     }
     if !f.is_fip {
         insert_switch_scrutinee_drops(f, &value_states, &escaped_vals, structs);
+        insert_owned_local_drops(f, structs);
+    }
+}
+
+fn is_droppable_kind(kind: LocalKind) -> bool {
+    matches!(
+        kind,
+        LocalKind::BoxedAcyclic | LocalKind::CowContainer | LocalKind::SharedAtomic
+    )
+}
+
+fn compute_reachable_flags(f: &MirFn) -> Vec<bool> {
+    let mut reachable = vec![false; f.blocks.len()];
+    let mut stack = vec![f.entry];
+    while let Some(bid) = stack.pop() {
+        let idx = bid.0 as usize;
+        if idx >= reachable.len() || reachable[idx] {
+            continue;
+        }
+        reachable[idx] = true;
+        match &f.blocks[idx].term {
+            Terminator::Goto { target, .. } => stack.push(*target),
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                stack.push(*then_bb);
+                stack.push(*else_bb);
+            }
+            Terminator::SwitchTag {
+                arms, default_bb, ..
+            } => {
+                for (_, abb) in arms {
+                    stack.push(*abb);
+                }
+                if let Some(dbb) = default_bb {
+                    stack.push(*dbb);
+                }
+            }
+            Terminator::DeferEdge {
+                body_bb,
+                cleanup_bb,
+                resume_bb,
+            } => {
+                stack.push(*body_bb);
+                stack.push(*cleanup_bb);
+                stack.push(*resume_bb);
+            }
+            Terminator::Return(_) | Terminator::Unreachable => {}
+        }
+    }
+    reachable
+}
+
+fn is_fresh_owning_producer(f: &MirFn, val: ValueId) -> bool {
+    let mut defs: FxHashMap<ValueId, &InstKind> = FxHashMap::default();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            if let Some(res) = inst.result {
+                defs.insert(res, &inst.kind);
+            }
+        }
+    }
+    let mut cur = val;
+    let mut seen = FxHashSet::default();
+    while seen.insert(cur) {
+        let Some(kind) = defs.get(&cur).copied() else {
+            return false;
+        };
+        match kind {
+            InstKind::Copy(inner) => cur = *inner,
+            InstKind::AllocStruct { .. }
+            | InstKind::AllocEnum { .. }
+            | InstKind::Reuse { .. }
+            | InstKind::CallDirect { .. }
+            | InstKind::CallDynTrait { .. } => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn collect_slot_alias_values(
+    f: &MirFn,
+    slot: LocalSlot,
+    stored_val: ValueId,
+) -> FxHashSet<ValueId> {
+    let mut slot_vals = FxHashSet::default();
+    slot_vals.insert(stored_val);
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            if let (Some(res), InstKind::LoadLocal(s)) = (inst.result, &inst.kind)
+                && *s == slot
+            {
+                slot_vals.insert(res);
+            }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let (Some(res), InstKind::Copy(src)) = (inst.result, &inst.kind)
+                    && slot_vals.contains(src)
+                    && slot_vals.insert(res)
+                {
+                    changed = true;
+                }
+            }
+        }
+    }
+    slot_vals
+}
+
+fn slot_escapes_or_consumed(
+    f: &MirFn,
+    slot: LocalSlot,
+    slot_vals: &FxHashSet<ValueId>,
+    structs: &FxHashMap<String, Vec<(String, Ty)>>,
+) -> bool {
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            let escaped = match &inst.kind {
+                InstKind::CallDirect { args, .. } => args.iter().any(|&(mode, av)| {
+                    slot_vals.contains(&av)
+                        && (mode == ParamOwnership::OwnedTake
+                            || local_kind_of(&inst.ty, structs) == LocalKind::CapsuleHandle)
+                }),
+                InstKind::CallDynTrait { receiver, args, .. } => {
+                    slot_vals.contains(receiver)
+                        || args.iter().any(|&(mode, av)| {
+                            slot_vals.contains(&av)
+                                && (mode == ParamOwnership::OwnedTake
+                                    || local_kind_of(&inst.ty, structs) == LocalKind::CapsuleHandle)
+                        })
+                }
+                InstKind::AllocStruct { fields, .. } => {
+                    fields.iter().any(|(_, fv)| slot_vals.contains(fv))
+                }
+                InstKind::AllocEnum { fields, .. }
+                | InstKind::Reuse { fields, .. }
+                | InstKind::MakeClosure {
+                    captures: fields, ..
+                } => fields.iter().any(|fv| slot_vals.contains(fv)),
+                InstKind::DestWrite { value, .. }
+                | InstKind::MakeDynObject { value, .. }
+                | InstKind::LexicalHandlerPush { value, .. } => slot_vals.contains(value),
+                InstKind::Reset { scrutinee, .. } => slot_vals.contains(scrutinee),
+                InstKind::StoreLocal(other, val) => *other != slot && slot_vals.contains(val),
+                InstKind::RcDecLocal(v) | InstKind::RcDecAtomic(v) => slot_vals.contains(v),
+                InstKind::FieldProj { base, .. } | InstKind::IndexProj { base, .. } => {
+                    slot_vals.contains(base)
+                        && local_kind_of(&inst.ty, structs) != LocalKind::Unboxed
+                }
+                _ => false,
+            };
+            if escaped {
+                return true;
+            }
+        }
+        match &bb.term {
+            Terminator::Return(Some(v)) if slot_vals.contains(v) => return true,
+            Terminator::Goto { args, .. } if args.iter().any(|a| slot_vals.contains(a)) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn insert_owned_local_drops(f: &mut MirFn, structs: &FxHashMap<String, Vec<(String, Ty)>>) {
+    let param_slots: FxHashSet<LocalSlot> = f.params.iter().map(|p| p.slot).collect();
+    let reachable = compute_reachable_flags(f);
+    let preds = compute_preds(f);
+    let doms = compute_dominators(f, &preds);
+    let locals = f.locals.clone();
+
+    for info in locals.iter().rev() {
+        if param_slots.contains(&info.slot) {
+            continue;
+        }
+        let kind = local_kind_of(&info.ty, structs);
+        if !is_droppable_kind(kind) {
+            continue;
+        }
+
+        let mut stores = Vec::new();
+        for bb in &f.blocks {
+            if !reachable[bb.id.0 as usize] {
+                continue;
+            }
+            for inst in &bb.insts {
+                if let InstKind::StoreLocal(s, val) = &inst.kind
+                    && *s == info.slot
+                {
+                    stores.push((bb.id, *val));
+                }
+            }
+        }
+        if stores.len() != 1 {
+            continue;
+        }
+        let (store_bid, stored_val) = stores[0];
+        if !is_fresh_owning_producer(f, stored_val) {
+            continue;
+        }
+        let slot_vals = collect_slot_alias_values(f, info.slot, stored_val);
+        if slot_escapes_or_consumed(f, info.slot, &slot_vals, structs) {
+            continue;
+        }
+
+        for bidx in 0..f.blocks.len() {
+            let bb = &f.blocks[bidx];
+            if !reachable[bidx]
+                || bb.is_defer_cleanup
+                || !matches!(bb.term, Terminator::Return(_))
+                || !doms[bidx].contains(&store_bid)
+            {
+                continue;
+            }
+            let span = f.blocks[bidx]
+                .insts
+                .last()
+                .map_or_else(|| Span::empty(kolv_span::FileId(0), 0), |i| i.span);
+            let drop_v = ValueId(f.value_types.len() as u32);
+            f.value_types.push(info.ty.clone());
+            f.blocks[bidx].insts.push(MirInst {
+                result: Some(drop_v),
+                ty: info.ty.clone(),
+                kind: InstKind::LoadLocal(info.slot),
+                span,
+                origin: Provenance::new(PassTag::Perceus, "load owned local slot for scope drop"),
+            });
+            let dec = if kind == LocalKind::SharedAtomic {
+                InstKind::RcDecAtomic(drop_v)
+            } else {
+                InstKind::RcDecLocal(drop_v)
+            };
+            f.blocks[bidx].insts.push(MirInst {
+                result: None,
+                ty: info.ty.clone(),
+                kind: dec,
+                span,
+                origin: Provenance::new(PassTag::Perceus, "drop owned local slot on return"),
+            });
+        }
     }
 }
 

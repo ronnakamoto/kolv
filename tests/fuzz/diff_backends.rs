@@ -395,6 +395,9 @@ extern void *kolv_capsule_raw_new(size_t payload_size, size_t payload_align);
 extern void *kolv_capsule_raw_lock(void *cap, size_t payload_align);
 extern void kolv_capsule_raw_unlock(void *cap);
 extern void kolv_capsule_raw_free(void *cap, size_t payload_align);
+extern size_t kolv_alloc_count(void);
+extern size_t kolv_free_count(void);
+extern void kolv_reset_alloc_count(void);
 extern int64_t cur_enum_fip_main(void);
 extern int64_t cur_dps_main(void);
 
@@ -423,6 +426,7 @@ static void *worker(void *raw) {
 }
 
 int main(void) {
+    kolv_reset_alloc_count();
     void *cap = kolv_capsule_raw_new(sizeof(uint64_t), 8);
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     uint64_t tsan_cnt = 0;
@@ -447,6 +451,7 @@ int main(void) {
     kolv_capsule_raw_unlock(cap);
 #endif
     kolv_capsule_raw_free(cap, 8);
+    assert(kolv_alloc_count() == kolv_free_count());
     return 0;
 }
 ",
