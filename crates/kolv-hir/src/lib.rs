@@ -101,6 +101,7 @@ mod tests {
             include_str!("../../../tests/ui/parser/02_bundle_matmul.kolv"),
             include_str!("../../../tests/ui/parser/03_arena_with.kolv"),
             include_str!("../../../tests/ui/parser/04_parallel_capsule.kolv"),
+            include_str!("../../../tests/ui/parser/05_ffi_repr_c_defaults.kolv"),
         ];
         for (idx, src) in samples.iter().enumerate() {
             let res = lower_source(FileId(idx as u32), src);

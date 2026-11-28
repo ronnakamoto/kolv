@@ -99,6 +99,9 @@ pub mod codes {
     pub const E0212_NON_EXHAUSTIVE_MATCH: ErrorCode = ErrorCode::err(212);
     pub const E0215_TRAIT_COHERENCE: ErrorCode = ErrorCode::err(215);
     pub const E0220_INVALID_TRY: ErrorCode = ErrorCode::err(220);
+    pub const E0230_INVALID_FFI_TYPE: ErrorCode = ErrorCode::err(230);
+    pub const E0231_NON_POD_REPR_C: ErrorCode = ErrorCode::err(231);
+    pub const E0232_INVALID_DEFAULT_PARAM: ErrorCode = ErrorCode::err(232);
     pub const W0201_UNREACHABLE_ARM: ErrorCode = ErrorCode::warn(201);
     pub const E0301_MISSING_BUNDLE_MODE: ErrorCode = ErrorCode::err(301);
     pub const E0302_MISSING_INOUT: ErrorCode = ErrorCode::err(302);

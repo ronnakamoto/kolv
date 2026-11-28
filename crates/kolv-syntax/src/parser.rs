@@ -321,8 +321,11 @@ impl Parser<'_> {
 
     fn parse_top_level_item(&mut self) {
         let m = self.start();
+        let mut is_extern = false;
         while self.at(SyntaxKind::At) {
-            self.parse_attribute();
+            if self.parse_attribute().as_deref() == Some("extern") {
+                is_extern = true;
+            }
         }
         let _ = self.eat(SyntaxKind::PubKw);
 
@@ -331,7 +334,7 @@ impl Parser<'_> {
                 self.parse_import_inner(m);
             }
             SyntaxKind::FnKw => {
-                self.parse_fn_inner(m, true);
+                self.parse_fn_inner(m, !is_extern);
             }
             SyntaxKind::BundleKw => {
                 self.parse_bundle_inner(m);
@@ -393,14 +396,18 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_attribute(&mut self) {
+    fn parse_attribute(&mut self) -> Option<String> {
         let m = self.start();
         self.bump(); // @
+        let attr_name = self
+            .at(SyntaxKind::Ident)
+            .then(|| self.current_text().to_owned());
         let _ = self.expect(SyntaxKind::Ident, "expected attribute name after `@`");
         if self.at(SyntaxKind::LParen) {
             self.parse_arg_list();
         }
         m.complete(self, SyntaxKind::Attribute);
+        attr_name
     }
 
     fn parse_import_inner(&mut self, m: Marker) {
@@ -475,6 +482,9 @@ impl Parser<'_> {
             if self.eat(SyntaxKind::Colon) {
                 self.eat_param_mode();
                 self.parse_type_ref();
+            }
+            if self.eat(SyntaxKind::Eq) {
+                self.parse_expr();
             }
             pm.complete(self, SyntaxKind::Param);
             if !self.eat(SyntaxKind::Comma) {

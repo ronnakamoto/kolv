@@ -418,7 +418,7 @@ fn collect_expr_captures(
                 collect_expr_captures(module, *callee, bound, false, out);
             }
             for a in args {
-                collect_expr_captures(module, a.expr, bound, false, out);
+                collect_expr_captures(module, a.expr, bound, a.explicit_inout, out);
             }
         }
         ExprKind::Closure {

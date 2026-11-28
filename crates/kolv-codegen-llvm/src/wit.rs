@@ -50,7 +50,9 @@ fn sanitize_wit_ident(raw: &str) -> String {
 
 /// Returns `true` when `f` has a Canonical-ABI-compatible signature for WIT Component export.
 pub(crate) fn is_component_export_fn(f: &MirFn) -> bool {
-    !f.name.contains("::")
+    !f.is_closure
+        && f.export_symbol.is_none()
+        && !f.name.contains("::")
         && !f.name.contains('.')
         && !f.uses_dps
         && f.params

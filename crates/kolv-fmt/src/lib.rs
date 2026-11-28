@@ -341,6 +341,7 @@ mod tests {
             include_str!("../../../tests/ui/parser/02_bundle_matmul.kolv"),
             include_str!("../../../tests/ui/parser/03_arena_with.kolv"),
             include_str!("../../../tests/ui/parser/04_parallel_capsule.kolv"),
+            include_str!("../../../tests/ui/parser/05_ffi_repr_c_defaults.kolv"),
         ];
 
         for (idx, src) in samples.iter().enumerate() {
@@ -382,6 +383,20 @@ mod tests {
         assert_eq!(
             format_source(FileId(0), bad),
             Err(FormatError::SyntaxErrors)
+        );
+    }
+
+    #[test]
+    fn formats_ffi_repr_c_and_default_params_idempotently() {
+        let src = "@repr( C )\nstruct PodQuad:\n    x:F32\n    y:F32\n\n@extern( \"c_add_quad\" )\nfn c_add_quad(q:in PodQuad,scale:Int = 2)->F32\n\n@export( \"kolv_cb\" )\nfn cb(val:Int = -1)->Int:\n    return val\n";
+        let formatted = format_source(FileId(0), src).expect("formats ffi & defaults");
+        assert_eq!(
+            formatted,
+            "@repr(C)\nstruct PodQuad:\n    x: F32\n    y: F32\n\n@extern(\"c_add_quad\")\nfn c_add_quad(q: in PodQuad, scale: Int = 2) -> F32\n\n@export(\"kolv_cb\")\nfn cb(val: Int = -1) -> Int:\n    return val\n"
+        );
+        assert_eq!(
+            format_source(FileId(0), &formatted).expect("idempotent"),
+            formatted
         );
     }
 }

@@ -1,6 +1,6 @@
 //! LLVM IR type mapping, Tree-Borrows-justified pointer attributes, and frozen ABI layouts.
 
-use kolv_mir::{MirModule, ParamOwnership};
+use kolv_mir::{CStructLayout, MirModule, ParamOwnership, c_struct_layout};
 use kolv_types::Ty;
 use rustc_hash::FxHashMap;
 
@@ -45,6 +45,21 @@ pub fn llvm_ty_for(ty: &Ty) -> LlvmTy {
     }
 }
 
+/// Maps a semantic Kolv type to its C ABI LLVM IR type string (for `@extern`/`@export`).
+pub fn llvm_ffi_ir_for(ty: &Ty) -> &'static str {
+    match ty {
+        Ty::Unit => "void",
+        Ty::Bool | Ty::U8 | Ty::I8 => "i8",
+        Ty::U16 | Ty::I16 => "i16",
+        Ty::U32 | Ty::I32 => "i32",
+        Ty::F32 => "float",
+        Ty::F64 => "double",
+        Ty::Named { name, .. } if name == "Id" => "i64",
+        Ty::Str | Ty::Tuple(_) | Ty::DynTrait(_) | Ty::Fn { .. } | Ty::Named { .. } => "ptr",
+        _ => "i64",
+    }
+}
+
 /// Returns LLVM parameter attributes backed by Kolv's Tree Borrows & MVS guarantees.
 ///
 /// `BorrowIn` receives `readonly nofree align 8` (allowing shared `in` aliasing like
@@ -53,6 +68,9 @@ pub fn llvm_ty_for(ty: &Ty) -> LlvmTy {
 /// `OwnedTake` receives `noalias align 8`; `DestOut` receives `noalias writeonly align 8`.
 pub fn param_attrs(ownership: ParamOwnership, ty: &Ty) -> &'static str {
     if llvm_ty_for(ty) != LlvmTy::Ptr {
+        return "";
+    }
+    if matches!(ty, Ty::Fn { .. }) || matches!(ty, Ty::Named { name, .. } if name == "RawPtr") {
         return "";
     }
     let deref = if is_buffer_ty(ty) { 24 } else { 8 };
@@ -65,6 +83,33 @@ pub fn param_attrs(ownership: ParamOwnership, ty: &Ty) -> &'static str {
         (ParamOwnership::OwnedTake, _) => " noalias align 8 dereferenceable(8)",
         (ParamOwnership::DestOut, _) => " noalias writeonly align 8 dereferenceable(8)",
     }
+}
+
+/// Parameter attributes aware of `@repr(C)` alignment (avoiding over-aligned UB on C stacks).
+pub fn param_attrs_with_layouts(
+    layouts: &ModuleLayouts,
+    ownership: ParamOwnership,
+    ty: &Ty,
+) -> String {
+    if let Some(sname) = ty_head_name(ty)
+        && let Some(c) = layouts.repr_c_layout(sname)
+    {
+        let align = c.align.max(1);
+        let size = c.size.max(1);
+        return match ownership {
+            ParamOwnership::BorrowIn => {
+                format!(" readonly nofree align {align} dereferenceable({size})")
+            }
+            ParamOwnership::BorrowInout => {
+                format!(" noalias nofree align {align} dereferenceable({size})")
+            }
+            ParamOwnership::OwnedTake => format!(" noalias align {align} dereferenceable({size})"),
+            ParamOwnership::DestOut => {
+                format!(" noalias writeonly align {align} dereferenceable({size})")
+            }
+        };
+    }
+    param_attrs(ownership, ty).to_owned()
 }
 
 fn is_buffer_ty(ty: &Ty) -> bool {
@@ -98,6 +143,7 @@ pub fn elem_stride_for_ty(ty: &Ty) -> i64 {
 #[derive(Debug, Clone, Default)]
 pub struct ModuleLayouts {
     structs: FxHashMap<String, Vec<String>>,
+    repr_c: FxHashMap<String, CStructLayout>,
     enums: FxHashMap<String, EnumLayout>,
 }
 
@@ -142,11 +188,50 @@ impl ModuleLayouts {
             })
             .collect();
 
-        Self { structs, enums }
+        let repr_c = mir
+            .repr_c_structs
+            .iter()
+            .filter_map(|name| {
+                c_struct_layout(name, &mir.structs, &mir.repr_c_structs)
+                    .map(|lay| (name.clone(), lay))
+            })
+            .collect();
+
+        Self {
+            structs,
+            repr_c,
+            enums,
+        }
     }
 
     pub fn is_struct_ty(&self, ty: &Ty) -> bool {
         ty_head_name(ty).is_some_and(|n| self.structs.contains_key(n))
+    }
+
+    pub fn is_repr_c(&self, name: &str) -> bool {
+        self.repr_c.contains_key(name)
+    }
+
+    pub fn repr_c_layout(&self, name: &str) -> Option<&CStructLayout> {
+        self.repr_c.get(name)
+    }
+
+    pub fn elem_layout(&self, ty: &Ty) -> (i64, i64) {
+        match ty {
+            Ty::Unit | Ty::Bool | Ty::U8 | Ty::I8 => (1, 1),
+            Ty::U16 | Ty::I16 => (2, 2),
+            Ty::U32 | Ty::I32 | Ty::F32 => (4, 4),
+            Ty::Named { name, args } if args.is_empty() => {
+                self.repr_c.get(name).map_or((8, 8), |c| {
+                    (i64::from(c.size.max(1)), i64::from(c.align.max(1)))
+                })
+            }
+            _ => (8, 8),
+        }
+    }
+
+    pub fn elem_stride_for_ty(&self, ty: &Ty) -> i64 {
+        self.elem_layout(ty).0
     }
 
     pub fn is_enum_ty(&self, ty: &Ty) -> bool {

@@ -85,7 +85,7 @@ impl Ty {
                 | Self::F64
                 | Self::Bool
                 | Self::Unit
-        ) || matches!(self, Self::Named { name, .. } if name == "Id")
+        ) || matches!(self, Self::Named { name, .. } if matches!(name.as_str(), "Id" | "RawPtr"))
     }
 }
 

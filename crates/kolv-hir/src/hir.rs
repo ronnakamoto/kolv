@@ -95,13 +95,27 @@ pub struct LocalInfo {
 }
 
 /// Function parameter in HIR.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HirParam {
     pub local: LocalId,
     pub name: String,
     pub mode: PassMode,
     pub ty: Option<TypeExpr>,
+    pub default_val: Option<ExprId>,
     pub span: Span,
+}
+
+impl std::hash::Hash for HirParam {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.local.hash(state);
+        self.name.hash(state);
+        self.mode.hash(state);
+        self.ty.hash(state);
+        self.span.hash(state);
+        if let Some(dv) = self.default_val {
+            dv.hash(state);
+        }
+    }
 }
 
 /// Top-level or trait/impl function declaration.
@@ -114,6 +128,8 @@ pub struct HirFn {
     pub is_fip: bool,
     pub is_test: bool,
     pub is_py_export: bool,
+    pub extern_symbol: Option<String>,
+    pub export_symbol: Option<String>,
     pub generic_params: Vec<HirGenericParam>,
     pub params: Vec<HirParam>,
     pub ret_ty: Option<TypeExpr>,
@@ -149,14 +165,29 @@ pub struct HirStructField {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HirStruct {
     pub id: StructId,
     pub name: String,
     pub is_pub: bool,
+    pub is_repr_c: bool,
     pub generic_params: Vec<HirGenericParam>,
     pub fields: Vec<HirStructField>,
     pub span: Span,
+}
+
+impl std::hash::Hash for HirStruct {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+        self.name.hash(state);
+        self.is_pub.hash(state);
+        self.generic_params.hash(state);
+        self.fields.hash(state);
+        self.span.hash(state);
+        if self.is_repr_c {
+            true.hash(state);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -424,15 +455,39 @@ pub struct ModuleInterface {
 }
 
 /// Exported signature of one function (body excluded for early-cutoff memoization).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FnSigSummary {
     pub name: String,
     pub is_pub: bool,
     pub is_fip: bool,
+    pub extern_symbol: Option<String>,
+    pub export_symbol: Option<String>,
     pub generic_params: Vec<HirGenericParam>,
     pub params: Vec<(String, PassMode, Option<TypeExpr>)>,
+    pub required_params: usize,
     pub ret_ty: Option<TypeExpr>,
     pub span: Span,
+}
+
+impl std::hash::Hash for FnSigSummary {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+        self.is_pub.hash(state);
+        self.is_fip.hash(state);
+        self.generic_params.hash(state);
+        self.params.hash(state);
+        self.ret_ty.hash(state);
+        self.span.hash(state);
+        if self.extern_symbol.is_some() {
+            self.extern_symbol.hash(state);
+        }
+        if self.export_symbol.is_some() {
+            self.export_symbol.hash(state);
+        }
+        if self.required_params != self.params.len() {
+            self.required_params.hash(state);
+        }
+    }
 }
 
 /// Complete arena-indexed HIR module lowered from one source file.
@@ -598,21 +653,30 @@ fn strip_param(idx: u32, p: &HirParam) -> HirParam {
         name: p.name.clone(),
         mode: p.mode,
         ty: p.ty.as_ref().map(strip_type_expr),
+        default_val: None,
         span: zero_span(p.span),
     }
 }
 
 fn strip_fn_sig(f: &HirFn) -> FnSigSummary {
+    let required_params = f
+        .params
+        .iter()
+        .take_while(|p| p.default_val.is_none())
+        .count();
     FnSigSummary {
         name: f.name.clone(),
         is_pub: f.is_pub,
         is_fip: f.is_fip,
+        extern_symbol: f.extern_symbol.clone(),
+        export_symbol: f.export_symbol.clone(),
         generic_params: f.generic_params.iter().map(strip_generic_param).collect(),
         params: f
             .params
             .iter()
             .map(|p| (p.name.clone(), p.mode, p.ty.as_ref().map(strip_type_expr)))
             .collect(),
+        required_params,
         ret_ty: f.ret_ty.as_ref().map(strip_type_expr),
         span: zero_span(f.span),
     }
@@ -631,6 +695,7 @@ fn strip_struct(id: StructId, s: &HirStruct) -> HirStruct {
         id,
         name: s.name.clone(),
         is_pub: s.is_pub,
+        is_repr_c: s.is_repr_c,
         generic_params: s.generic_params.iter().map(strip_generic_param).collect(),
         fields: s
             .fields

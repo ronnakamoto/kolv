@@ -228,4 +228,30 @@ theorem defer_runs_at_lexical_exit (drops1 drops2 deferredIds : List Nat) :
     | cons _ tl ih => simp [List.map, isDeferEvent]
   simp only [scopeTrace, List.filter_append, hfilter, List.nil_append, hkeep, and_self]
 
+/-- Escaping closure environment allocation (24 + 8N header cell) preserves heap acyclicity
+    whenever all captured references point to older allocations (`< fresh`). -/
+def allocEscClosureEnv (h : Heap) (fresh : Nat) (caps : List Nat) : Heap :=
+  allocFresh h fresh { kind := .localNonAtomic, rc := 1, children := caps }
+
+/-- Boxing a concrete value behind a `dyn Trait` fat object `{hdr, data_ptr, vtable_ptr}`
+    preserves heap acyclicity when `dataPtr` precedes `fresh`. -/
+def allocDynObject (h : Heap) (fresh : Nat) (dataPtr : Nat) : Heap :=
+  allocFresh h fresh { kind := .localNonAtomic, rc := 1, children := [dataPtr] }
+
+theorem esc_closure_env_preserves_acyclic
+    (h : Heap) (hacy : AcyclicHeap h) (fresh : Nat) (caps : List Nat)
+    (hdom : ∀ a, h a ≠ none → a < fresh)
+    (hcaps : ∀ c ∈ caps, c < fresh) :
+    AcyclicHeap (allocEscClosureEnv h fresh caps) :=
+  alloc_preserves_acyclic h hacy fresh { kind := .localNonAtomic, rc := 1, children := caps }
+    hdom hcaps
+
+theorem dyn_box_preserves_acyclic
+    (h : Heap) (hacy : AcyclicHeap h) (fresh : Nat) (dataPtr : Nat)
+    (hdom : ∀ a, h a ≠ none → a < fresh)
+    (hptr : dataPtr < fresh) :
+    AcyclicHeap (allocDynObject h fresh dataPtr) :=
+  alloc_preserves_acyclic h hacy fresh { kind := .localNonAtomic, rc := 1, children := [dataPtr] }
+    hdom (fun c hc => by simp only [List.mem_singleton] at hc; subst hc; exact hptr)
+
 end KolvCore

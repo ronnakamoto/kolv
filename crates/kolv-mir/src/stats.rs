@@ -55,7 +55,7 @@ impl ExplainStats {
         let mut functions = Vec::with_capacity(module.functions.len());
         let mut sites = Vec::new();
         for f in &module.functions {
-            functions.push(collect_fn_stats(f, &mut sites));
+            functions.push(collect_fn_stats(f, &module.repr_c_structs, &mut sites));
         }
         Self { functions, sites }
     }
@@ -72,7 +72,11 @@ impl ExplainStats {
     }
 }
 
-fn collect_fn_stats(f: &MirFn, sites: &mut Vec<ExplainSite>) -> FnExplainStats {
+fn collect_fn_stats(
+    f: &MirFn,
+    repr_c_structs: &rustc_hash::FxHashSet<String>,
+    sites: &mut Vec<ExplainSite>,
+) -> FnExplainStats {
     let mut s = FnExplainStats {
         fn_name: f.name.clone(),
         is_fip: f.is_fip,
@@ -92,7 +96,10 @@ fn collect_fn_stats(f: &MirFn, sites: &mut Vec<ExplainSite>) -> FnExplainStats {
                 InstKind::RcIncAtomic(_) => s.rc_inc_atomic += 1,
                 InstKind::RcDecAtomic(_) => s.rc_dec_atomic += 1,
                 InstKind::Reuse { .. } => s.reuse_sites += 1,
-                InstKind::AllocStruct { .. } | InstKind::AllocEnum { .. } => s.fresh_allocs += 1,
+                InstKind::AllocStruct { name, .. } if !repr_c_structs.contains(name) => {
+                    s.fresh_allocs += 1;
+                }
+                InstKind::AllocEnum { .. } => s.fresh_allocs += 1,
                 InstKind::CowEnsureUnique { .. } => s.cow_checks += 1,
                 InstKind::DetachIfShared { .. } => s.detach_if_shared += 1,
                 InstKind::DestWrite { .. } => s.dps_writes += 1,

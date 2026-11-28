@@ -38,7 +38,7 @@ fn generate_dyn_vtables(module: &mut MirModule) {
                         concrete_ty: concrete_ty.clone(),
                         trait_name: trait_name.clone(),
                         methods: collect_trait_method_names(module, trait_name),
-                        has_drop: layout.needs_rc,
+                        has_drop: layout.needs_rc || module.repr_c_structs.contains(concrete_ty),
                         has_clone: true,
                     });
                     next_id += 1;
@@ -92,6 +92,11 @@ fn collect_dyn_traits_in_ty(ty: &Ty, out: &mut Vec<String>) {
 }
 
 fn collect_trait_method_names(module: &MirModule, trait_name: &str) -> Vec<String> {
+    if let Some(methods) = module.traits.get(trait_name)
+        && !methods.is_empty()
+    {
+        return methods.clone();
+    }
     let mut methods = Vec::new();
     for f in &module.functions {
         for bb in &f.blocks {
@@ -119,7 +124,7 @@ fn specialize_generic_calls(module: &mut MirModule) {
     let template_map: FxHashMap<String, MirFn> = module
         .functions
         .iter()
-        .filter(|f| !f.generic_params.is_empty())
+        .filter(|f| !f.is_closure && !f.generic_params.is_empty())
         .map(|f| (f.name.clone(), f.clone()))
         .collect();
 

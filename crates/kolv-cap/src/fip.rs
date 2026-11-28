@@ -105,7 +105,7 @@ fn verify_stmts(
                     let is_scalar = types
                         .local_types
                         .get(src_lid.0 as usize)
-                        .is_some_and(Ty::is_unboxed_scalar);
+                        .is_some_and(|ty| is_unboxed_or_pod(ty, &types.repr_c_structs));
                     if !is_scalar && let PatKind::Bind { .. } = module.pat(*pat).kind {
                         aliases.insert(*src_lid, (module.expr(*init).span, stmt_span));
                     }
@@ -362,6 +362,9 @@ fn verify_call(
         );
     }
     if let ExprKind::Path { name, local: None } = &module.expr(callee).kind {
+        if types.repr_c_structs.contains(name) {
+            return credits;
+        }
         let is_enum_ctor = types.enum_ctors.contains(name);
         if is_enum_ctor {
             if credits > 0 {
@@ -392,7 +395,7 @@ fn verify_call(
         } else if let Some(sig) = types.fn_sigs.get(name)
             && !sig.is_fip
             && sig.ret != Ty::Unit
-            && !sig.ret.is_unboxed_scalar()
+            && !is_unboxed_or_pod(&sig.ret, &types.repr_c_structs)
             && !matches!(name.as_str(), "todo")
         {
             diagnostics.push(
@@ -417,4 +420,8 @@ fn verify_call(
         );
     }
     credits
+}
+
+fn is_unboxed_or_pod(ty: &Ty, repr_c: &rustc_hash::FxHashSet<String>) -> bool {
+    ty.is_unboxed_scalar() || matches!(ty, Ty::Named { name, .. } if repr_c.contains(name))
 }

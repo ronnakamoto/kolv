@@ -1,0 +1,39 @@
+# GUI-WO-00 canonical syntax, formatter, and HIR fixture: FFI, @repr(C) POD, defaults, traits, closures
+
+@repr(C)
+struct Vec2:
+    x: F32
+    y: F32
+
+@repr(C)
+struct PodQuad:
+    pos: Vec2
+    w: F32
+    h: F32
+    rgba: U32
+    flags: U8
+
+@extern("c_quad_score")
+fn c_quad_score(q: in PodQuad, scale: Int = 2) -> F32
+
+trait Widget:
+    fn area(in self) -> Int
+
+impl Widget for PodQuad:
+    fn area(in self) -> Int:
+        return (self.w * self.h).to_int()
+
+fn make_widget_quad(w: F32 = 4.0, h: F32 = 5.0) -> PodQuad:
+    return PodQuad(pos: Vec2(x: 1.0, y: 2.0), w: w, h: h, rgba: 255, flags: 1)
+
+fn make_offset(take base: Int) -> esc fn(Int) -> Int:
+    return |x: Int| base + x
+
+@export("kolv_widget_entry")
+fn widget_entry() -> Int:
+    let q = make_widget_quad(h: 6.0)
+    var acc: Int = q.area()
+    let step = |d: Int| acc + d
+    let adder = make_offset(10)
+    let w: dyn Widget = q
+    return step(adder(5)) + w.area()

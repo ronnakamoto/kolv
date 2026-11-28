@@ -164,6 +164,7 @@ pub enum InstKind {
     Copy(ValueId),
     LoadLocal(LocalSlot),
     StoreLocal(LocalSlot, ValueId),
+    AddrOfLocal(LocalSlot),
     Unary {
         op: UnaryOp,
         val: ValueId,
@@ -219,6 +220,10 @@ pub enum InstKind {
         callee: String,
         args: Vec<(ParamOwnership, ValueId)>,
     },
+    CallClosure {
+        callee: ValueId,
+        args: Vec<(ParamOwnership, ValueId)>,
+    },
     CallDynTrait {
         trait_name: String,
         method: String,
@@ -229,6 +234,16 @@ pub enum InstKind {
         fn_name: String,
         is_esc: bool,
         captures: Vec<ValueId>,
+    },
+    ClosureEnvLoad {
+        env: ValueId,
+        index: u32,
+        by_ref: bool,
+    },
+    ClosureEnvStore {
+        env: ValueId,
+        index: u32,
+        value: ValueId,
     },
     MakeDynObject {
         concrete_ty: String,
@@ -317,10 +332,107 @@ pub struct MirVtable {
     pub has_clone: bool,
 }
 
+/// External C-ABI `@extern("sym")` function or cross-module imported Kolv function.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MirExternFn {
+    pub name: String,
+    pub symbol: String,
+    pub params: Vec<(ParamOwnership, Ty)>,
+    pub ret_ty: Ty,
+    pub uses_dps: bool,
+    pub is_c_abi: bool,
+}
+
+/// Natural C ABI field offset, size, and alignment inside a `@repr(C)` POD struct.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CFieldLayout {
+    pub name: String,
+    pub ty: Ty,
+    pub offset: u32,
+    pub size: u32,
+    pub align: u32,
+}
+
+/// Complete C ABI size, alignment, and field offsets for a `@repr(C)` POD struct.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CStructLayout {
+    pub size: u32,
+    pub align: u32,
+    pub fields: Vec<CFieldLayout>,
+}
+
+/// Computes natural C layout (`sizeof`, `alignof`, `offsetof`) for a `@repr(C)` struct.
+pub fn c_struct_layout<S: std::hash::BuildHasher, S2: std::hash::BuildHasher>(
+    name: &str,
+    structs: &std::collections::HashMap<String, Vec<(String, Ty)>, S>,
+    repr_c_structs: &std::collections::HashSet<String, S2>,
+) -> Option<CStructLayout> {
+    c_struct_layout_inner(name, structs, repr_c_structs, &mut FxHashSet::default())
+}
+
+fn c_struct_layout_inner<S: std::hash::BuildHasher, S2: std::hash::BuildHasher>(
+    name: &str,
+    structs: &std::collections::HashMap<String, Vec<(String, Ty)>, S>,
+    repr_c_structs: &std::collections::HashSet<String, S2>,
+    visiting: &mut FxHashSet<String>,
+) -> Option<CStructLayout> {
+    if !repr_c_structs.contains(name) || !visiting.insert(name.to_owned()) {
+        return None;
+    }
+    let fields = structs.get(name)?;
+    let mut offset = 0u32;
+    let mut max_align = 1u32;
+    let mut out = Vec::with_capacity(fields.len());
+    for (fname, fty) in fields {
+        let (fsize, falign) = c_ty_size_align(fty, structs, repr_c_structs, visiting);
+        let align = falign.max(1);
+        offset = (offset + align - 1) & !(align - 1);
+        out.push(CFieldLayout {
+            name: fname.clone(),
+            ty: fty.clone(),
+            offset,
+            size: fsize,
+            align,
+        });
+        offset += fsize;
+        max_align = max_align.max(align);
+    }
+    visiting.remove(name);
+    let size = (offset + max_align - 1) & !(max_align - 1);
+    Some(CStructLayout {
+        size,
+        align: max_align,
+        fields: out,
+    })
+}
+
+fn c_ty_size_align<S: std::hash::BuildHasher, S2: std::hash::BuildHasher>(
+    ty: &Ty,
+    structs: &std::collections::HashMap<String, Vec<(String, Ty)>, S>,
+    repr_c_structs: &std::collections::HashSet<String, S2>,
+    visiting: &mut FxHashSet<String>,
+) -> (u32, u32) {
+    match ty {
+        Ty::Unit => (0, 1),
+        Ty::Bool | Ty::U8 | Ty::I8 => (1, 1),
+        Ty::U16 | Ty::I16 => (2, 2),
+        Ty::U32 | Ty::I32 | Ty::F32 => (4, 4),
+        Ty::Named { name, args } if args.is_empty() && repr_c_structs.contains(name) => {
+            c_struct_layout_inner(name, structs, repr_c_structs, visiting)
+                .map_or((8, 8), |l| (l.size, l.align))
+        }
+        _ => (8, 8),
+    }
+}
+
 /// Complete MIR function unit.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct MirFn {
     pub name: String,
+    pub export_symbol: Option<String>,
+    pub is_closure: bool,
+    pub closure_capture_tys: Vec<Ty>,
     pub generic_params: Vec<String>,
     pub params: Vec<MirParam>,
     pub ret_ty: Ty,
@@ -338,18 +450,24 @@ pub struct MirFn {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirModule {
     pub structs: FxHashMap<String, Vec<(String, Ty)>>,
+    pub repr_c_structs: FxHashSet<String>,
     pub enums: FxHashMap<String, Vec<(String, Vec<Ty>)>>,
     pub strings: Vec<String>,
+    pub traits: FxHashMap<String, Vec<String>>,
     pub vtables: Vec<MirVtable>,
+    pub extern_fns: Vec<MirExternFn>,
     pub functions: Vec<MirFn>,
 }
 
 impl std::hash::Hash for MirModule {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.structs.len().hash(state);
+        self.repr_c_structs.len().hash(state);
         self.enums.len().hash(state);
         self.strings.hash(state);
+        self.traits.len().hash(state);
         self.vtables.hash(state);
+        self.extern_fns.hash(state);
         self.functions.hash(state);
     }
 }
@@ -403,6 +521,7 @@ fn local_kind_inner<S: std::hash::BuildHasher>(
                 LocalKind::BoxedAcyclic
             }
         }
+        Ty::Fn { is_esc: false, .. } => LocalKind::Unboxed,
         _ => LocalKind::BoxedAcyclic,
     }
 }
@@ -458,16 +577,23 @@ fn layout_inner<S: std::hash::BuildHasher>(
             is_cow: false,
             kind,
         },
-        Ty::DynTrait(_) => Layout {
+        Ty::Tuple(elems) => layout_sequence(elems.iter(), 1, false, kind, structs, visiting),
+        Ty::Named { name, .. } => layout_named(name, kind, is_cow, structs, visiting),
+        Ty::Fn { is_esc: false, .. } => Layout {
+            size: 8,
+            align: 8,
+            needs_rc: false,
+            is_cow: false,
+            kind: LocalKind::Unboxed,
+        },
+        Ty::DynTrait(_) | Ty::Fn { is_esc: true, .. } => Layout {
             size: 16,
             align: 8,
             needs_rc: true,
             is_cow: false,
             kind: LocalKind::BoxedAcyclic,
         },
-        Ty::Tuple(elems) => layout_sequence(elems.iter(), 1, false, kind, structs, visiting),
-        Ty::Named { name, .. } => layout_named(name, kind, is_cow, structs, visiting),
-        Ty::Str | Ty::Fn { .. } | Ty::Param(_) | Ty::Infer(_) | Ty::Error => Layout {
+        Ty::Str | Ty::Param(_) | Ty::Infer(_) | Ty::Error => Layout {
             size: 16,
             align: 8,
             needs_rc: !matches!(ty, Ty::Param(_) | Ty::Infer(_) | Ty::Error),
@@ -512,7 +638,7 @@ fn layout_named<S: std::hash::BuildHasher>(
     structs: &std::collections::HashMap<String, Vec<(String, Ty)>, S>,
     visiting: &mut FxHashSet<String>,
 ) -> Layout {
-    if name == "Id" {
+    if matches!(name, "Id" | "RawPtr") {
         return Layout {
             size: 8,
             align: 8,
@@ -566,6 +692,13 @@ impl MirFn {
         if self.is_fip {
             flags.push("@fip");
         }
+        if self.is_closure {
+            flags.push("closure");
+        }
+        if let Some(sym) = &self.export_symbol {
+            flags.push("export");
+            let _ = sym;
+        }
         if self.uses_dps {
             flags.push("dps");
         }
@@ -602,6 +735,21 @@ impl MirModule {
     /// Formats every MIR function and generated `dyn Trait` vtable deterministically.
     pub fn dump(&self) -> String {
         let mut out = String::new();
+        for ext in &self.extern_fns {
+            let ps: Vec<String> = ext
+                .params
+                .iter()
+                .map(|(m, t)| format!("{m:?} {t}"))
+                .collect();
+            let _ = writeln!(
+                out,
+                "extern fn {}(\"{}\")({}) -> {}",
+                ext.name,
+                ext.symbol,
+                ps.join(", "),
+                ext.ret_ty
+            );
+        }
         for vt in &self.vtables {
             let _ = writeln!(
                 out,
@@ -671,6 +819,7 @@ fn format_inst_kind(kind: &InstKind) -> String {
         InstKind::Copy(v) => format!("copy {v}"),
         InstKind::LoadLocal(s) => format!("load {s}"),
         InstKind::StoreLocal(s, v) => format!("store {s} <- {v}"),
+        InstKind::AddrOfLocal(s) => format!("addr.local {s}"),
         InstKind::Unary { op, val } => format!("unary.{op:?} {val}"),
         InstKind::Binary { op, lhs, rhs } => format!("bin.{op:?} {lhs}, {rhs}"),
         InstKind::FieldProj {
@@ -733,6 +882,17 @@ fn format_call_and_runtime_inst(kind: &InstKind) -> String {
         InstKind::CallDirect { callee, args } => {
             let as_: Vec<String> = args.iter().map(|(m, v)| format!("{m:?} {v}")).collect();
             format!("call {callee}({})", as_.join(", "))
+        }
+        InstKind::CallClosure { callee, args } => {
+            let as_: Vec<String> = args.iter().map(|(m, v)| format!("{m:?} {v}")).collect();
+            format!("call.closure {callee}({})", as_.join(", "))
+        }
+        InstKind::ClosureEnvLoad { env, index, by_ref } => {
+            let ref_tag = if *by_ref { ".ref" } else { "" };
+            format!("closure.env_load{ref_tag} {env}[{index}]")
+        }
+        InstKind::ClosureEnvStore { env, index, value } => {
+            format!("closure.env_store {env}[{index}] <- {value}")
         }
         InstKind::CallDynTrait {
             trait_name,

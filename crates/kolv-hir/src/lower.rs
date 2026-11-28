@@ -235,6 +235,21 @@ impl LowerCtx {
         let id = StructId(self.module.structs.len() as u32);
         let name = first_ident(node).map_or_else(|| "<struct>".to_owned(), |t| t.text().to_owned());
         let is_pub = has_token(node, SyntaxKind::PubKw);
+        let mut is_repr_c = false;
+        if let Some(repr_attr) = find_attr(node, "repr") {
+            if extract_attr_ident_arg(&repr_attr).as_deref() == Some("C") {
+                is_repr_c = true;
+            } else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        codes::E0231_NON_POD_REPR_C,
+                        format!("unsupported `@repr` layout on struct `{name}`; only `@repr(C)` is supported"),
+                    )
+                    .with_primary_label(repr_attr.span(), "expected `@repr(C)`")
+                    .with_concept(ConceptTag::TypeBoundary),
+                );
+            }
+        }
         let generic_params = Self::lower_generic_params(node);
 
         let mut fields = Vec::new();
@@ -258,6 +273,7 @@ impl LowerCtx {
             id,
             name,
             is_pub,
+            is_repr_c,
             generic_params,
             fields,
             span: node.span(),
@@ -399,6 +415,10 @@ impl LowerCtx {
         let is_fip = has_attr(node, "fip");
         let is_test = has_attr(node, "test");
         let is_py_export = has_attr(node, "py_export");
+        let extern_symbol = find_attr(node, "extern")
+            .map(|attr| extract_attr_string_arg(&attr).unwrap_or_else(|| name.clone()));
+        let export_symbol = find_attr(node, "export")
+            .map(|attr| extract_attr_string_arg(&attr).unwrap_or_else(|| name.clone()));
         let generic_params = Self::lower_generic_params(node);
 
         self.push_scope();
@@ -434,6 +454,17 @@ impl LowerCtx {
         let body = find_child(node, SyntaxKind::Block).map(|blk| self.lower_block(&blk));
         self.pop_scope();
 
+        if extern_symbol.is_some() && body.is_some() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    codes::E0230_INVALID_FFI_TYPE,
+                    format!("`@extern` function `{name}` cannot have a Kolv body"),
+                )
+                .with_primary_label(node.span(), "remove body from `@extern` declaration")
+                .with_concept(ConceptTag::TypeBoundary),
+            );
+        }
+
         self.module.functions.push(HirFn {
             id,
             name,
@@ -441,6 +472,8 @@ impl LowerCtx {
             is_fip,
             is_test,
             is_py_export,
+            extern_symbol,
+            export_symbol,
             generic_params,
             params,
             ret_ty,
@@ -462,6 +495,11 @@ impl LowerCtx {
             let pname = first_ident(&child).map_or_else(|| "_".to_owned(), |t| t.text().to_owned());
             let mode = extract_param_mode(&child).unwrap_or(PassMode::In);
             let ty = find_type_child(&child).map(|t| lower_type_ref(&t));
+            let default_val = child
+                .children()
+                .into_iter()
+                .find(|c| is_expr_node(c.kind()))
+                .map(|e| self.lower_expr(&e));
             let kw_span = find_child(&child, SyntaxKind::ParamMode)
                 .map(|m| m.span())
                 .or_else(|| {
@@ -481,6 +519,7 @@ impl LowerCtx {
                 name: pname,
                 mode,
                 ty,
+                default_val,
                 span: child.span(),
             });
         }
@@ -1094,10 +1133,47 @@ fn find_token_span(node: &SyntaxNode, kind: SyntaxKind) -> Option<Span> {
         .map(|t| t.span())
 }
 
-fn has_attr(node: &SyntaxNode, attr_name: &str) -> bool {
-    node.children().into_iter().any(|c| {
-        c.kind() == SyntaxKind::Attribute && first_ident(&c).is_some_and(|t| t.text() == attr_name)
+fn find_attr(node: &SyntaxNode, attr_name: &str) -> Option<SyntaxNode> {
+    node.children().into_iter().find(|c| {
+        c.kind() == SyntaxKind::Attribute && first_ident(c).is_some_and(|t| t.text() == attr_name)
     })
+}
+
+fn has_attr(node: &SyntaxNode, attr_name: &str) -> bool {
+    find_attr(node, attr_name).is_some()
+}
+
+fn extract_attr_string_arg(attr: &SyntaxNode) -> Option<String> {
+    let arg_list = find_child(attr, SyntaxKind::ArgList)?;
+    for arg in arg_list.children() {
+        for expr in arg.children() {
+            if let Some(tok) = expr
+                .tokens()
+                .into_iter()
+                .find(|t| t.kind() == SyntaxKind::StringLit)
+            {
+                let raw = tok.text();
+                let inner = raw
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(raw);
+                return Some(inner.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn extract_attr_ident_arg(attr: &SyntaxNode) -> Option<String> {
+    let arg_list = find_child(attr, SyntaxKind::ArgList)?;
+    for arg in arg_list.children() {
+        for expr in arg.children() {
+            if let Some(tok) = first_ident(&expr) {
+                return Some(tok.text().to_owned());
+            }
+        }
+    }
+    None
 }
 
 fn extract_param_mode(node: &SyntaxNode) -> Option<PassMode> {
