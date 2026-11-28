@@ -2,14 +2,15 @@
 
 use kolv_diag::{Applicability, ConceptTag, Diagnostic, FixIt, TextEdit, codes};
 use kolv_hir::{
-    AssignOp, BinaryOp, ExprId, ExprKind, FnSigSummary, HirFn, HirModule, Literal, ModuleInterface,
-    PatId, PatKind, StmtId, StmtKind, TypeExpr, UnaryOp,
+    AssignOp, BinaryOp, ExprId, ExprKind, FnId, FnSigSummary, HirFn, HirModule, Literal,
+    ModuleInterface, PatId, PatKind, StmtId, StmtKind, TypeExpr, UnaryOp,
 };
 use kolv_span::Span;
 use kolv_syntax::PassMode;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::exhaustiveness::{EnumDefMap, VariantShape, check_match_exhaustiveness};
+use crate::traits::TraitRegistry;
 use crate::ty::Ty;
 use crate::unify::InferTable;
 
@@ -18,6 +19,10 @@ use crate::unify::InferTable;
 pub struct FnSig {
     pub generic_params: Vec<String>,
     pub params: Vec<(String, PassMode, Ty)>,
+    pub required_params: usize,
+    pub default_exprs: Vec<Option<ExprId>>,
+    pub extern_symbol: Option<String>,
+    pub export_symbol: Option<String>,
     pub ret: Ty,
     pub is_fip: bool,
 }
@@ -37,28 +42,40 @@ pub struct TypeChecker<'a> {
     pub expr_types: Vec<Ty>,
     pub local_types: Vec<Ty>,
     pub fn_sigs: FxHashMap<String, FnSig>,
+    pub impl_methods: FxHashMap<(String, String), FnSig>,
     pub structs: FxHashMap<String, Vec<(String, Ty)>>,
+    pub repr_c_structs: FxHashSet<String>,
     pub enums: EnumDefMap,
     pub ctor_to_enum: FxHashMap<String, (String, Vec<String>, Vec<Ty>)>,
     pub bundles: FxHashMap<(String, String), BundleSig>,
+    pub traits: TraitRegistry,
+    pub call_arg_params: FxHashMap<ExprId, Vec<usize>>,
     pub diagnostics: Vec<Diagnostic>,
+    impl_fn_self: FxHashMap<FnId, Ty>,
+    trait_fn_ids: FxHashSet<FnId>,
     current_ret: Option<Ty>,
     current_saw_try: bool,
 }
 
 impl<'a> TypeChecker<'a> {
-    pub fn new(module: &'a HirModule, imports: &[&ModuleInterface]) -> Self {
+    pub fn new(module: &'a HirModule, imports: &[&ModuleInterface], traits: TraitRegistry) -> Self {
         let mut tc = Self {
             module,
             table: InferTable::new(),
             expr_types: vec![Ty::Error; module.exprs.len()],
             local_types: vec![Ty::Error; module.locals.len()],
             fn_sigs: FxHashMap::default(),
+            impl_methods: FxHashMap::default(),
             structs: FxHashMap::default(),
+            repr_c_structs: FxHashSet::default(),
             enums: EnumDefMap::default(),
             ctor_to_enum: FxHashMap::default(),
             bundles: FxHashMap::default(),
+            traits,
+            call_arg_params: FxHashMap::default(),
             diagnostics: Vec::new(),
+            impl_fn_self: FxHashMap::default(),
+            trait_fn_ids: FxHashSet::default(),
             current_ret: None,
             current_saw_try: false,
         };
@@ -95,6 +112,9 @@ impl<'a> TypeChecker<'a> {
         for func in &self.module.functions {
             self.check_fn(func);
         }
+
+        self.validate_repr_c_structs();
+        self.validate_ffi_signatures();
 
         // Finalize any lingering inference variables across expression/local tables.
         for idx in 0..self.expr_types.len() {
@@ -195,36 +215,48 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn register_intrinsics(&mut self) {
+        fn simple_sig(params: Vec<(String, PassMode, Ty)>, ret: Ty, is_fip: bool) -> FnSig {
+            let required_params = params.len();
+            FnSig {
+                generic_params: Vec::new(),
+                default_exprs: vec![None; required_params],
+                extern_symbol: None,
+                export_symbol: None,
+                params,
+                required_params,
+                ret,
+                is_fip,
+            }
+        }
+
         self.fn_sigs.insert(
             "todo".to_owned(),
             FnSig {
                 generic_params: vec!["T".to_owned()],
                 params: Vec::new(),
+                required_params: 0,
+                default_exprs: Vec::new(),
+                extern_symbol: None,
+                export_symbol: None,
                 ret: Ty::Param("T".to_owned()),
                 is_fip: false,
             },
         );
         self.fn_sigs.insert(
             "sqrt".to_owned(),
-            FnSig {
-                generic_params: Vec::new(),
-                params: vec![("x".to_owned(), PassMode::In, Ty::F64)],
-                ret: Ty::F64,
-                is_fip: true,
-            },
+            simple_sig(vec![("x".to_owned(), PassMode::In, Ty::F64)], Ty::F64, true),
         );
         for bw in ["bit_shl", "bit_shr", "bit_and", "bit_or", "bit_xor"] {
             self.fn_sigs.insert(
                 bw.to_owned(),
-                FnSig {
-                    generic_params: Vec::new(),
-                    params: vec![
+                simple_sig(
+                    vec![
                         ("a".to_owned(), PassMode::In, Ty::Int),
                         ("b".to_owned(), PassMode::In, Ty::Int),
                     ],
-                    ret: Ty::Int,
-                    is_fip: true,
-                },
+                    Ty::Int,
+                    true,
+                ),
             );
         }
         self.fn_sigs.insert(
@@ -232,6 +264,10 @@ impl<'a> TypeChecker<'a> {
             FnSig {
                 generic_params: vec!["T".to_owned()],
                 params: vec![("x".to_owned(), PassMode::Take, Ty::Param("T".to_owned()))],
+                required_params: 1,
+                default_exprs: vec![None],
+                extern_symbol: None,
+                export_symbol: None,
                 ret: Ty::Unit,
                 is_fip: false,
             },
@@ -271,15 +307,8 @@ impl<'a> TypeChecker<'a> {
                 false,
             ),
         ] {
-            self.fn_sigs.insert(
-                name.to_owned(),
-                FnSig {
-                    generic_params: Vec::new(),
-                    params,
-                    ret,
-                    is_fip,
-                },
-            );
+            self.fn_sigs
+                .insert(name.to_owned(), simple_sig(params, ret, is_fip));
         }
     }
 
@@ -303,6 +332,9 @@ impl<'a> TypeChecker<'a> {
 
     fn register_interface(&mut self, iface: &ModuleInterface) {
         for st in &iface.structs {
+            if st.is_repr_c {
+                self.repr_c_structs.insert(st.name.clone());
+            }
             let fields = st
                 .fields
                 .iter()
@@ -327,6 +359,10 @@ impl<'a> TypeChecker<'a> {
                     FnSig {
                         generic_params: Vec::new(),
                         params: Vec::new(),
+                        required_params: 0,
+                        default_exprs: Vec::new(),
+                        extern_symbol: None,
+                        export_symbol: None,
                         ret: resolved,
                         is_fip: false,
                     },
@@ -336,7 +372,15 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn register_module_items(&mut self) {
+        for tr in &self.module.traits {
+            for &fid in &tr.methods {
+                self.trait_fn_ids.insert(fid);
+            }
+        }
         for st in &self.module.structs {
+            if st.is_repr_c {
+                self.repr_c_structs.insert(st.name.clone());
+            }
             let gps: Vec<String> = st.generic_params.iter().map(|g| g.name.clone()).collect();
             let fields = st
                 .fields
@@ -351,31 +395,64 @@ impl<'a> TypeChecker<'a> {
         for bd in &self.module.bundles {
             self.register_bundle(bd);
         }
+        for im in &self.module.impls {
+            let gps: Vec<String> = im.generic_params.iter().map(|g| g.name.clone()).collect();
+            let self_ty = self.resolve_type_expr(&im.self_ty, &gps);
+            for &fid in &im.methods {
+                self.impl_fn_self.insert(fid, self_ty.clone());
+            }
+        }
         for f in &self.module.functions {
+            if self.trait_fn_ids.contains(&f.id) {
+                continue;
+            }
             let gps: Vec<String> = f.generic_params.iter().map(|g| g.name.clone()).collect();
-            let params = f
+            let impl_self_ty = self.impl_fn_self.get(&f.id).cloned();
+            let params: Vec<(String, PassMode, Ty)> = f
                 .params
                 .iter()
                 .map(|p| {
-                    let ty =
+                    let ty = if let Some(st) = &impl_self_ty
+                        && p.name == "self"
+                        && p.ty.is_none()
+                    {
+                        st.clone()
+                    } else {
                         p.ty.as_ref()
-                            .map_or(Ty::Error, |t| self.resolve_type_expr(t, &gps));
+                            .map_or(Ty::Error, |t| self.resolve_type_expr(t, &gps))
+                    };
                     (p.name.clone(), p.mode, ty)
                 })
                 .collect();
+            let default_exprs: Vec<Option<ExprId>> =
+                f.params.iter().map(|p| p.default_val).collect();
+            let required_params = f
+                .params
+                .iter()
+                .take_while(|p| p.default_val.is_none())
+                .count();
             let ret = f
                 .ret_ty
                 .as_ref()
                 .map_or(Ty::Unit, |t| self.resolve_type_expr(t, &gps));
-            self.fn_sigs.insert(
-                f.name.clone(),
-                FnSig {
-                    generic_params: gps,
-                    params,
-                    ret,
-                    is_fip: f.is_fip,
-                },
-            );
+            let sig = FnSig {
+                generic_params: gps,
+                params,
+                required_params,
+                default_exprs,
+                extern_symbol: f.extern_symbol.clone(),
+                export_symbol: f.export_symbol.clone(),
+                ret,
+                is_fip: f.is_fip,
+            };
+            if let Some(Ty::Named {
+                name: self_name, ..
+            }) = impl_self_ty
+            {
+                self.impl_methods.insert((self_name, f.name.clone()), sig);
+            } else {
+                self.fn_sigs.insert(f.name.clone(), sig);
+            }
         }
     }
 
@@ -441,7 +518,7 @@ impl<'a> TypeChecker<'a> {
 
     fn register_fn_sig(&mut self, sig: &FnSigSummary) {
         let gps: Vec<String> = sig.generic_params.iter().map(|g| g.name.clone()).collect();
-        let params = sig
+        let params: Vec<(String, PassMode, Ty)> = sig
             .params
             .iter()
             .map(|(n, m, ty_opt)| {
@@ -451,6 +528,7 @@ impl<'a> TypeChecker<'a> {
                 (n.clone(), *m, ty)
             })
             .collect();
+        let default_exprs = vec![None; params.len()];
         let ret = sig
             .ret_ty
             .as_ref()
@@ -460,6 +538,10 @@ impl<'a> TypeChecker<'a> {
             FnSig {
                 generic_params: gps,
                 params,
+                required_params: sig.required_params,
+                default_exprs,
+                extern_symbol: sig.extern_symbol.clone(),
+                export_symbol: sig.export_symbol.clone(),
                 ret,
                 is_fip: sig.is_fip,
             },
@@ -551,6 +633,7 @@ impl<'a> TypeChecker<'a> {
                     | "Map"
                     | "Arena"
                     | "Id"
+                    | "RawPtr"
                     | "ArenaView"
                     | "Shared"
                     | "Capsule"
@@ -569,13 +652,40 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn check_fn(&mut self, func: &HirFn) {
+        if self.trait_fn_ids.contains(&func.id) {
+            return;
+        }
         let gps: Vec<String> = func.generic_params.iter().map(|g| g.name.clone()).collect();
+        let impl_self_ty = self.impl_fn_self.get(&func.id).cloned();
+        let mut saw_default = false;
         for p in &func.params {
-            let pty =
+            let pty = if let Some(st) = &impl_self_ty
+                && p.name == "self"
+                && p.ty.is_none()
+            {
+                st.clone()
+            } else {
                 p.ty.as_ref()
-                    .map_or(Ty::Error, |t| self.resolve_type_expr(t, &gps));
+                    .map_or(Ty::Error, |t| self.resolve_type_expr(t, &gps))
+            };
             if let Some(slot) = self.local_types.get_mut(p.local.0 as usize) {
-                *slot = pty;
+                *slot = pty.clone();
+            }
+            if let Some(def_eid) = p.default_val {
+                saw_default = true;
+                let _ = self.check_expr(def_eid, &pty);
+            } else if saw_default {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        codes::E0232_INVALID_DEFAULT_PARAM,
+                        format!(
+                            "required parameter `{}` cannot follow a parameter with a default value",
+                            p.name
+                        ),
+                    )
+                    .with_primary_label(p.span, "missing `= default` after earlier default parameter")
+                    .with_concept(ConceptTag::TypeBoundary),
+                );
             }
         }
 
@@ -786,9 +896,17 @@ impl<'a> TypeChecker<'a> {
     fn check_expr(&mut self, id: ExprId, expected: &Ty) -> Ty {
         let exp = self.table.resolve(expected);
         let actual = self.synth_expr_with_hint(id, Some(&exp));
+        let act_res = self.table.resolve(&actual);
         let span = self.module.expr(id).span;
-        self.table.unify(&exp, &actual, span, &mut self.diagnostics);
-        let res = self.table.resolve(&actual);
+        if let Ty::DynTrait(tr) = &exp
+            && let Ty::Named { name: concrete, .. } = &act_res
+            && self.traits.impls.contains(&(tr.clone(), concrete.clone()))
+        {
+            return exp;
+        }
+        self.table
+            .unify(&exp, &act_res, span, &mut self.diagnostics);
+        let res = self.table.resolve(&act_res);
         self.expr_types[id.0 as usize] = res.clone();
         res
     }
@@ -809,7 +927,7 @@ impl<'a> TypeChecker<'a> {
             ExprKind::Unary { op, expr: inner } => self.synth_unary(op, inner, span),
             ExprKind::Binary { op, lhs, rhs } => self.synth_binary(op, lhs, rhs, span),
             ExprKind::Range { start, end, .. } => self.synth_range(start, end),
-            ExprKind::Call { callee, args } => self.synth_call(callee, &args, hint, span),
+            ExprKind::Call { callee, args } => self.synth_call(id, callee, &args, hint, span),
             ExprKind::Field { base, name } => {
                 let base_ty = self.synth_expr(base);
                 self.synth_field(&base_ty, &name, span)
@@ -1160,6 +1278,7 @@ impl<'a> TypeChecker<'a> {
 
     fn synth_call(
         &mut self,
+        call_id: ExprId,
         callee_id: ExprId,
         args: &[kolv_hir::CallArg],
         hint: Option<&Ty>,
@@ -1195,7 +1314,9 @@ impl<'a> TypeChecker<'a> {
         // Method/static call: `receiver.method(args...)`
         if let ExprKind::Field { base, name: method } = self.module.expr(callee_id).kind.clone() {
             let base_ty = self.synth_expr(base);
-            if let Some(ret) = self.synth_method_call(base, &base_ty, &method, args, hint, span) {
+            if let Some(ret) =
+                self.synth_method_call(call_id, base, &base_ty, &method, args, hint, span)
+            {
                 self.expr_types[callee_id.0 as usize] = Ty::Fn {
                     params: Vec::new(),
                     ret: Box::new(ret.clone()),
@@ -1203,6 +1324,21 @@ impl<'a> TypeChecker<'a> {
                 };
                 return ret;
             }
+        }
+
+        // Direct named function call (supports named/default parameters and records call mapping).
+        if let ExprKind::Path { name, local: None } = &self.module.expr(callee_id).kind
+            && let Some(sig) = self.fn_sigs.get(name).cloned()
+        {
+            let allow_extra = name == "todo";
+            let (ret_ty, inst_params) =
+                self.check_call_with_sig(call_id, &sig, 0, allow_extra, args, span);
+            self.expr_types[callee_id.0 as usize] = Ty::Fn {
+                params: inst_params,
+                ret: Box::new(ret_ty.clone()),
+                is_esc: false,
+            };
+            return ret_ty;
         }
 
         let callee_ty = self.synth_expr(callee_id);
@@ -1251,8 +1387,127 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
+    fn check_call_with_sig(
+        &mut self,
+        call_id: ExprId,
+        sig: &FnSig,
+        skip_params: usize,
+        allow_extra_when_empty: bool,
+        args: &[kolv_hir::CallArg],
+        span: Span,
+    ) -> (Ty, Vec<(PassMode, Ty)>) {
+        let subst = fresh_subst(&sig.generic_params, &mut self.table);
+        let eff_start = skip_params.min(sig.params.len());
+        let eff_params = &sig.params[eff_start..];
+        let def_start = skip_params.min(sig.default_exprs.len());
+        let eff_defaults = &sig.default_exprs[def_start..];
+        let inst_params: Vec<(PassMode, Ty)> = eff_params
+            .iter()
+            .map(|(_, m, t)| (*m, substitute_params(t, &subst)))
+            .collect();
+
+        let mut assigned: Vec<Option<usize>> = vec![None; eff_params.len()];
+        let mut mapping: Vec<usize> = Vec::with_capacity(args.len());
+        let mut saw_label = false;
+
+        for (arg_idx, arg) in args.iter().enumerate() {
+            if let Some(lbl) = &arg.label {
+                saw_label = true;
+                if let Some(pidx) = eff_params.iter().position(|(pname, _, _)| pname == lbl) {
+                    if assigned[pidx].is_some() {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                codes::E0232_INVALID_DEFAULT_PARAM,
+                                format!("duplicate argument for parameter `{lbl}`"),
+                            )
+                            .with_primary_label(arg.span, "parameter already specified")
+                            .with_concept(ConceptTag::TypeBoundary),
+                        );
+                        let _ = self.synth_expr(arg.expr);
+                    } else {
+                        assigned[pidx] = Some(arg_idx);
+                        mapping.push(pidx);
+                        let expected = substitute_params(&eff_params[pidx].2, &subst);
+                        let _ = self.check_expr(arg.expr, &expected);
+                    }
+                } else {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            codes::E0232_INVALID_DEFAULT_PARAM,
+                            format!("unknown parameter label `{lbl}`"),
+                        )
+                        .with_primary_label(arg.span, "no parameter with this name")
+                        .with_concept(ConceptTag::TypeBoundary),
+                    );
+                    let _ = self.synth_expr(arg.expr);
+                }
+            } else {
+                if saw_label {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            codes::E0232_INVALID_DEFAULT_PARAM,
+                            "positional argument cannot follow a labeled argument",
+                        )
+                        .with_primary_label(
+                            arg.span,
+                            "add parameter label or move before labeled args",
+                        )
+                        .with_concept(ConceptTag::TypeBoundary),
+                    );
+                }
+                let pidx = arg_idx;
+                if pidx < eff_params.len() && assigned[pidx].is_none() {
+                    assigned[pidx] = Some(arg_idx);
+                    mapping.push(pidx);
+                    let expected = substitute_params(&eff_params[pidx].2, &subst);
+                    let _ = self.check_expr(arg.expr, &expected);
+                } else {
+                    let _ = self.synth_expr(arg.expr);
+                }
+            }
+        }
+
+        let skip_arity = eff_params.is_empty() && allow_extra_when_empty;
+        if !skip_arity {
+            if args.len() > eff_params.len() {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        codes::E0203_TYPE_MISMATCH,
+                        format!(
+                            "expected at most {} argument(s), found {}",
+                            eff_params.len(),
+                            args.len()
+                        ),
+                    )
+                    .with_primary_label(span, "too many arguments"),
+                );
+            }
+            for (pidx, slot) in assigned.iter().enumerate() {
+                if slot.is_none() && eff_defaults.get(pidx).copied().flatten().is_none() {
+                    let pname = &eff_params[pidx].0;
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            codes::E0203_TYPE_MISMATCH,
+                            format!("missing required argument `{pname}`"),
+                        )
+                        .with_primary_label(
+                            span,
+                            format!("required parameter `{pname}` not supplied"),
+                        ),
+                    );
+                }
+            }
+        }
+
+        self.call_arg_params.insert(call_id, mapping);
+        (substitute_params(&sig.ret, &subst), inst_params)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn synth_method_call(
         &mut self,
+        call_id: ExprId,
         base_expr: ExprId,
         base_ty: &Ty,
         method: &str,
@@ -1285,6 +1540,21 @@ impl<'a> TypeChecker<'a> {
                 return conv;
             }
         }
+        if let Ty::DynTrait(tr) = &resolved {
+            if let Some(methods) = self.traits.traits.get(tr).cloned()
+                && let Some(msig) = methods.iter().find(|m| m.name == method)
+            {
+                for (arg, (_, pkey)) in args.iter().zip(msig.params.iter().skip(1)) {
+                    let pty = Self::resolve_trait_type_key(pkey);
+                    let _ = self.check_expr(arg.expr, &pty);
+                }
+                for arg in args.iter().skip(msig.params.len().saturating_sub(1)) {
+                    let _ = self.synth_expr(arg.expr);
+                }
+                return Some(Self::resolve_trait_type_key(&msig.ret));
+            }
+            return None;
+        }
         if let Ty::Named { name, args: targs } = resolved {
             if let Some(ty) =
                 self.synth_collection_method(base_expr, &name, &targs, method, args, hint, span)
@@ -1294,21 +1564,62 @@ impl<'a> TypeChecker<'a> {
             if let Some(ty) = self.synth_runtime_method(&name, &targs, method, args, hint) {
                 return Some(ty);
             }
+            if let Some(sig) = self
+                .impl_methods
+                .get(&(name.clone(), method.to_owned()))
+                .cloned()
+            {
+                let (ret_ty, _) = self.check_call_with_sig(call_id, &sig, 1, false, args, span);
+                return Some(ret_ty);
+            }
         }
 
         // Fall back to top-level method/function signature lookup for user types.
         if let Some(sig) = self.fn_sigs.get(method).cloned() {
-            let subst = fresh_subst(&sig.generic_params, &mut self.table);
-            for (arg, (_, _, pty)) in args.iter().zip(sig.params.iter().skip(1)) {
-                let _ = self.check_expr(arg.expr, &substitute_params(pty, &subst));
-            }
-            return Some(substitute_params(&sig.ret, &subst));
+            let (ret_ty, _) = self.check_call_with_sig(call_id, &sig, 1, false, args, span);
+            return Some(ret_ty);
         }
 
         None
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn resolve_trait_type_key(key: &str) -> Ty {
+        let trimmed = key.trim();
+        match trimmed {
+            "()" => Ty::Unit,
+            "Int" => Ty::Int,
+            "U8" => Ty::U8,
+            "U16" => Ty::U16,
+            "U32" => Ty::U32,
+            "U64" => Ty::U64,
+            "I8" => Ty::I8,
+            "I16" => Ty::I16,
+            "I32" => Ty::I32,
+            "I64" => Ty::I64,
+            "F32" => Ty::F32,
+            "F64" => Ty::F64,
+            "Bool" => Ty::Bool,
+            "Str" => Ty::Str,
+            "<ty>" => Ty::Error,
+            _ => {
+                if let Some(lbr) = trimmed.find('[')
+                    && let Some(rbr) = trimmed.rfind(']')
+                {
+                    let base = trimmed[..lbr].trim().to_owned();
+                    let inner = &trimmed[lbr + 1..rbr];
+                    let args = inner.split(',').map(Self::resolve_trait_type_key).collect();
+                    Ty::Named { name: base, args }
+                } else {
+                    Ty::Named {
+                        name: trimmed.to_owned(),
+                        args: Vec::new(),
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn synth_collection_method(
         &mut self,
         base_expr: ExprId,
@@ -1343,6 +1654,13 @@ impl<'a> TypeChecker<'a> {
                     let _ = self.check_expr(a.expr, &elem);
                 }
                 Some(Ty::Unit)
+            }
+            ("Vec", "as_slice") => {
+                let elem = targs.first().cloned().unwrap_or_else(|| self.table.fresh());
+                Some(Ty::Named {
+                    name: "Slice".to_owned(),
+                    args: vec![elem],
+                })
             }
             (n, "len") if n == "Vec" || Self::is_zero_copy_view_name(n) => Some(Ty::Int),
             ("Map", "new") => {
@@ -1668,11 +1986,22 @@ impl<'a> TypeChecker<'a> {
         match expr.kind {
             ExprKind::Path { name, .. } => match name.as_str() {
                 "Int" => Ty::Int,
+                "I8" => Ty::I8,
+                "I16" => Ty::I16,
+                "I32" => Ty::I32,
+                "I64" => Ty::I64,
                 "U8" => Ty::U8,
+                "U16" => Ty::U16,
+                "U32" => Ty::U32,
+                "U64" => Ty::U64,
                 "F32" => Ty::F32,
                 "F64" => Ty::F64,
                 "Bool" => Ty::Bool,
                 "Str" => Ty::Str,
+                "RawPtr" => Ty::Named {
+                    name: "RawPtr".to_owned(),
+                    args: Vec::new(),
+                },
                 _ => Ty::Named {
                     name,
                     args: Vec::new(),
@@ -1710,6 +2039,192 @@ impl<'a> TypeChecker<'a> {
             map.entry(g.clone()).or_insert_with(|| self.table.fresh());
         }
         map
+    }
+
+    fn is_pod_ty(&self, ty: &Ty, visiting: &mut FxHashSet<String>) -> bool {
+        match ty {
+            Ty::Error
+            | Ty::Int
+            | Ty::U8
+            | Ty::U16
+            | Ty::U32
+            | Ty::U64
+            | Ty::I8
+            | Ty::I16
+            | Ty::I32
+            | Ty::I64
+            | Ty::F32
+            | Ty::F64
+            | Ty::Bool => true,
+            Ty::Named { name, .. } if matches!(name.as_str(), "Id" | "RawPtr") => true,
+            Ty::Named { name, args } if args.is_empty() && self.repr_c_structs.contains(name) => {
+                if !visiting.insert(name.clone()) {
+                    return false;
+                }
+                let ok = self
+                    .structs
+                    .get(name)
+                    .is_some_and(|fs| fs.iter().all(|(_, ft)| self.is_pod_ty(ft, visiting)));
+                visiting.remove(name);
+                ok
+            }
+            _ => false,
+        }
+    }
+
+    fn validate_repr_c_structs(&mut self) {
+        let structs = self.module.structs.clone();
+        for st in &structs {
+            if !st.is_repr_c {
+                continue;
+            }
+            if !st.generic_params.is_empty() {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        codes::E0231_NON_POD_REPR_C,
+                        format!(
+                            "`@repr(C)` struct `{}` cannot have generic parameters",
+                            st.name
+                        ),
+                    )
+                    .with_primary_label(st.span, "remove generic parameters from `@repr(C)` struct")
+                    .with_concept(ConceptTag::TypeBoundary),
+                );
+            }
+            let Some(field_tys) = self.structs.get(&st.name).cloned() else {
+                continue;
+            };
+            let mut visiting = FxHashSet::default();
+            visiting.insert(st.name.clone());
+            for (hir_f, (_, fty)) in st.fields.iter().zip(field_tys.iter()) {
+                if !self.is_pod_ty(fty, &mut visiting) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            codes::E0231_NON_POD_REPR_C,
+                            format!(
+                                "`@repr(C)` struct `{}` field `{}` has non-POD type `{fty}`",
+                                st.name, hir_f.name
+                            ),
+                        )
+                        .with_primary_label(
+                            hir_f.span,
+                            "only scalars, `RawPtr`, `Id`, and `@repr(C)` structs are allowed",
+                        )
+                        .with_concept(ConceptTag::TypeBoundary),
+                    );
+                }
+            }
+        }
+    }
+
+    fn is_ffi_ty(&self, ty: &Ty, allow_unit: bool) -> bool {
+        match ty {
+            Ty::Unit => allow_unit,
+            Ty::Error
+            | Ty::Int
+            | Ty::U8
+            | Ty::U16
+            | Ty::U32
+            | Ty::U64
+            | Ty::I8
+            | Ty::I16
+            | Ty::I32
+            | Ty::I64
+            | Ty::F32
+            | Ty::F64
+            | Ty::Bool => true,
+            Ty::Named { name, .. }
+                if matches!(
+                    name.as_str(),
+                    "Id" | "RawPtr"
+                        | "Slice"
+                        | "ArrowArrayView"
+                        | "ArrowDeviceArray"
+                        | "ArrowStream"
+                        | "DlPackTensor"
+                ) =>
+            {
+                true
+            }
+            Ty::Named { name, args } if args.is_empty() && self.repr_c_structs.contains(name) => {
+                true
+            }
+            Ty::Fn {
+                params,
+                ret,
+                is_esc: false,
+            } => params.iter().all(|(_, p)| self.is_ffi_ty(p, false)) && self.is_ffi_ty(ret, true),
+            _ => false,
+        }
+    }
+
+    fn validate_ffi_signatures(&mut self) {
+        let functions = self.module.functions.clone();
+        for func in &functions {
+            if func.extern_symbol.is_none() && func.export_symbol.is_none() {
+                continue;
+            }
+            if func.extern_symbol.is_some() && func.export_symbol.is_some() {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        codes::E0230_INVALID_FFI_TYPE,
+                        format!(
+                            "function `{}` cannot have both `@extern` and `@export`",
+                            func.name
+                        ),
+                    )
+                    .with_primary_label(func.span, "conflicting FFI attributes")
+                    .with_concept(ConceptTag::TypeBoundary),
+                );
+            }
+            if !func.generic_params.is_empty() {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        codes::E0230_INVALID_FFI_TYPE,
+                        format!(
+                            "FFI function `{}` cannot declare generic type parameters",
+                            func.name
+                        ),
+                    )
+                    .with_primary_label(func.span, "remove generic parameters for C ABI")
+                    .with_concept(ConceptTag::TypeBoundary),
+                );
+            }
+            let Some(sig) = self.fn_sigs.get(&func.name).cloned() else {
+                continue;
+            };
+            for (hir_p, (_, _, pty)) in func.params.iter().zip(sig.params.iter()) {
+                if !self.is_ffi_ty(pty, false) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            codes::E0230_INVALID_FFI_TYPE,
+                            format!(
+                                "FFI parameter `{}` has non-C-ABI type `{pty}`",
+                                hir_p.name
+                            ),
+                        )
+                        .with_primary_label(
+                            hir_p.span,
+                            "use FFI-safe scalar, `RawPtr`, `Slice`, `@repr(C)` struct, or `fn` pointer",
+                        )
+                        .with_concept(ConceptTag::TypeBoundary),
+                    );
+                }
+            }
+            if !self.is_ffi_ty(&sig.ret, true) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        codes::E0230_INVALID_FFI_TYPE,
+                        format!(
+                            "FFI function `{}` has non-C-ABI return type `{}`",
+                            func.name, sig.ret
+                        ),
+                    )
+                    .with_primary_label(func.span, "return type is not FFI-safe")
+                    .with_concept(ConceptTag::TypeBoundary),
+                );
+            }
+        }
     }
 }
 

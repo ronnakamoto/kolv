@@ -223,6 +223,7 @@ struct RcRewriteCtx<'a> {
     owned_consume_counts: &'a FxHashMap<ValueId, usize>,
     escaped_vals: &'a FxHashSet<ValueId>,
     live_past_end: &'a FxHashSet<ValueId>,
+    non_take_loaded_vals: &'a FxHashSet<ValueId>,
     structs: &'a FxHashMap<String, Vec<(String, Ty)>>,
     value_types: &'a [Ty],
 }
@@ -232,6 +233,7 @@ fn insert_perceus_rc(f: &mut MirFn, structs: &FxHashMap<String, Vec<(String, Ty)
     let (owned_consume_counts, escaped_vals) = collect_consumed_and_escaped(f, &value_states);
     let live_past_end = collect_live_past_block_end(f);
     let slot_copies = collect_slot_alias_copies(f, structs);
+    let non_take_loaded_vals = collect_non_take_loaded_values(f);
 
     let value_types = f.value_types.clone();
     let ctx = RcRewriteCtx {
@@ -240,6 +242,7 @@ fn insert_perceus_rc(f: &mut MirFn, structs: &FxHashMap<String, Vec<(String, Ty)
         owned_consume_counts: &owned_consume_counts,
         escaped_vals: &escaped_vals,
         live_past_end: &live_past_end,
+        non_take_loaded_vals: &non_take_loaded_vals,
         structs,
         value_types: &value_types,
     };
@@ -247,9 +250,56 @@ fn insert_perceus_rc(f: &mut MirFn, structs: &FxHashMap<String, Vec<(String, Ty)
         rewrite_block_rc(bb, &ctx);
         insert_slot_copy_incs(bb, &slot_copies);
     }
+    if f.is_closure {
+        insert_closure_env_return_incs(f, structs);
+    }
     if !f.is_fip {
         insert_switch_scrutinee_drops(f, &value_states, &escaped_vals, structs);
         insert_owned_local_drops(f, structs);
+    }
+}
+
+fn insert_closure_env_return_incs(f: &mut MirFn, structs: &FxHashMap<String, Vec<(String, Ty)>>) {
+    let mut env_loaded = FxHashSet::default();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            if let (Some(res), InstKind::ClosureEnvLoad { .. }) = (inst.result, &inst.kind) {
+                env_loaded.insert(res);
+            }
+        }
+    }
+    if env_loaded.is_empty() {
+        return;
+    }
+    for bb in &mut f.blocks {
+        if let Terminator::Return(Some(rv)) = bb.term
+            && env_loaded.contains(&rv)
+        {
+            let ty = f
+                .value_types
+                .get(rv.0 as usize)
+                .cloned()
+                .unwrap_or(Ty::Error);
+            let lk = local_kind_of(&ty, structs);
+            if is_droppable_kind(lk) {
+                let rc_kind = if lk == LocalKind::SharedAtomic {
+                    InstKind::RcIncAtomic(rv)
+                } else {
+                    InstKind::RcIncLocal(rv)
+                };
+                let span = bb
+                    .insts
+                    .last()
+                    .map_or_else(|| Span::empty(kolv_span::FileId(0), 0), |i| i.span);
+                bb.insts.push(MirInst {
+                    result: None,
+                    ty,
+                    kind: rc_kind,
+                    span,
+                    origin: Provenance::new(PassTag::Perceus, "retain returned closure capture"),
+                });
+            }
+        }
     }
 }
 
@@ -323,7 +373,10 @@ fn is_fresh_owning_producer(f: &MirFn, val: ValueId) -> bool {
             | InstKind::AllocEnum { .. }
             | InstKind::Reuse { .. }
             | InstKind::CallDirect { .. }
-            | InstKind::CallDynTrait { .. } => return true,
+            | InstKind::CallClosure { .. }
+            | InstKind::CallDynTrait { .. }
+            | InstKind::MakeClosure { is_esc: true, .. }
+            | InstKind::MakeDynObject { .. } => return true,
             _ => return false,
         }
     }
@@ -372,11 +425,13 @@ fn slot_escapes_or_consumed(
     for bb in &f.blocks {
         for inst in &bb.insts {
             let escaped = match &inst.kind {
-                InstKind::CallDirect { args, .. } => args.iter().any(|&(mode, av)| {
-                    slot_vals.contains(&av)
-                        && (mode == ParamOwnership::OwnedTake
-                            || local_kind_of(&inst.ty, structs) == LocalKind::CapsuleHandle)
-                }),
+                InstKind::CallDirect { args, .. } | InstKind::CallClosure { args, .. } => {
+                    args.iter().any(|&(mode, av)| {
+                        slot_vals.contains(&av)
+                            && (mode == ParamOwnership::OwnedTake
+                                || local_kind_of(&inst.ty, structs) == LocalKind::CapsuleHandle)
+                    })
+                }
                 InstKind::CallDynTrait { receiver, args, .. } => {
                     slot_vals.contains(receiver)
                         || args.iter().any(|&(mode, av)| {
@@ -388,13 +443,11 @@ fn slot_escapes_or_consumed(
                 InstKind::AllocStruct { fields, .. } => {
                     fields.iter().any(|(_, fv)| slot_vals.contains(fv))
                 }
-                InstKind::AllocEnum { fields, .. }
-                | InstKind::Reuse { fields, .. }
-                | InstKind::MakeClosure {
-                    captures: fields, ..
-                } => fields.iter().any(|fv| slot_vals.contains(fv)),
+                InstKind::AllocEnum { fields, .. } | InstKind::Reuse { fields, .. } => {
+                    fields.iter().any(|fv| slot_vals.contains(fv))
+                }
                 InstKind::DestWrite { value, .. }
-                | InstKind::MakeDynObject { value, .. }
+                | InstKind::ClosureEnvStore { value, .. }
                 | InstKind::LexicalHandlerPush { value, .. } => slot_vals.contains(value),
                 InstKind::Reset { scrutinee, .. } => slot_vals.contains(scrutinee),
                 InstKind::StoreLocal(other, val) => *other != slot && slot_vals.contains(val),
@@ -402,6 +455,7 @@ fn slot_escapes_or_consumed(
                 InstKind::FieldProj { base, .. } | InstKind::IndexProj { base, .. } => {
                     slot_vals.contains(base)
                         && local_kind_of(&inst.ty, structs) != LocalKind::Unboxed
+                        && inst.result.is_some_and(|rv| projected_val_escapes(f, rv))
                 }
                 _ => false,
             };
@@ -412,6 +466,63 @@ fn slot_escapes_or_consumed(
         match &bb.term {
             Terminator::Return(Some(v)) if slot_vals.contains(v) => return true,
             Terminator::Goto { args, .. } if args.iter().any(|a| slot_vals.contains(a)) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn projected_val_escapes(f: &MirFn, root: ValueId) -> bool {
+    let mut aliases = FxHashSet::default();
+    aliases.insert(root);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let (Some(res), InstKind::Copy(src)) = (inst.result, &inst.kind)
+                    && aliases.contains(src)
+                    && aliases.insert(res)
+                {
+                    changed = true;
+                }
+            }
+        }
+    }
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            let escaped = match &inst.kind {
+                InstKind::StoreLocal(_, v)
+                | InstKind::MakeDynObject { value: v, .. }
+                | InstKind::DestWrite { value: v, .. }
+                | InstKind::ClosureEnvStore { value: v, .. }
+                | InstKind::LexicalHandlerPush { value: v, .. } => aliases.contains(v),
+                InstKind::AllocStruct { fields, .. } => {
+                    fields.iter().any(|(_, v)| aliases.contains(v))
+                }
+                InstKind::AllocEnum { fields, .. }
+                | InstKind::Reuse { fields, .. }
+                | InstKind::MakeClosure {
+                    is_esc: true,
+                    captures: fields,
+                    ..
+                } => fields.iter().any(|v| aliases.contains(v)),
+                InstKind::CallDirect { args, .. }
+                | InstKind::CallClosure { args, .. }
+                | InstKind::CallDynTrait { args, .. } => args
+                    .iter()
+                    .any(|&(mode, av)| mode == ParamOwnership::OwnedTake && aliases.contains(&av)),
+                _ => false,
+            };
+            if escaped {
+                return true;
+            }
+        }
+        match &bb.term {
+            Terminator::Return(Some(v)) if aliases.contains(v) => return true,
+            Terminator::Goto { args, .. } if args.iter().any(|a| aliases.contains(a)) => {
                 return true;
             }
             _ => {}
@@ -770,6 +881,13 @@ fn classify_ownership_states(
         })
         .map(|p| p.slot)
         .collect();
+    let take_param_slots: FxHashSet<_> = f
+        .params
+        .iter()
+        .filter(|p| p.ownership == ParamOwnership::OwnedTake)
+        .map(|p| p.slot)
+        .collect();
+    let _ = &take_param_slots;
 
     for bb in &f.blocks {
         for &(pv, ref pty) in &bb.params {
@@ -786,7 +904,15 @@ fn classify_ownership_states(
             }
             if matches!(
                 inst.kind,
-                InstKind::DestSlot { .. } | InstKind::DestFieldAddr { .. }
+                InstKind::DestSlot { .. }
+                    | InstKind::DestFieldAddr { .. }
+                    | InstKind::ConstUnit
+                    | InstKind::ConstInt(_)
+                    | InstKind::ConstFloat(_)
+                    | InstKind::ConstBool(_)
+                    | InstKind::ConstStr(_)
+                    | InstKind::AddrOfLocal(_)
+                    | InstKind::MakeClosure { is_esc: false, .. }
             ) {
                 value_states[res.0 as usize] = OwnershipState::Unboxed;
                 continue;
@@ -797,9 +923,15 @@ fn classify_ownership_states(
             }
             let is_borrowed = match &inst.kind {
                 InstKind::LoadLocal(slot) => borrow_slots.contains(slot),
-                InstKind::FieldProj { base, .. }
-                | InstKind::IndexProj { base, .. }
-                | InstKind::Copy(base) => value_states[base.0 as usize] == OwnershipState::Borrowed,
+                InstKind::ClosureEnvLoad { .. }
+                | InstKind::FieldProj { .. }
+                | InstKind::IndexProj { .. } => true,
+                InstKind::CallDirect { callee, .. }
+                    if matches!(callee.as_str(), "method::as_bytes" | "method::as_slice") =>
+                {
+                    true
+                }
+                InstKind::Copy(base) => value_states[base.0 as usize] == OwnershipState::Borrowed,
                 _ => false,
             };
             if is_borrowed {
@@ -819,7 +951,7 @@ fn collect_consumed_and_escaped(
     for bb in &f.blocks {
         for inst in &bb.insts {
             match &inst.kind {
-                InstKind::CallDirect { args, .. } => {
+                InstKind::CallDirect { args, .. } | InstKind::CallClosure { args, .. } => {
                     for &(mode, av) in args {
                         if mode == ParamOwnership::OwnedTake
                             && value_states[av.0 as usize] == OwnershipState::OwnedUnique
@@ -837,12 +969,24 @@ fn collect_consumed_and_escaped(
                         }
                     }
                 }
-                InstKind::AllocEnum { fields, .. } | InstKind::Reuse { fields, .. } => {
+                InstKind::AllocEnum { fields, .. }
+                | InstKind::Reuse { fields, .. }
+                | InstKind::MakeClosure {
+                    is_esc: true,
+                    captures: fields,
+                    ..
+                } => {
                     for fv in fields {
                         if value_states[fv.0 as usize] == OwnershipState::OwnedUnique {
                             *owned_consume_counts.entry(*fv).or_insert(0) += 1;
                             escaped_vals.insert(*fv);
                         }
+                    }
+                }
+                InstKind::MakeDynObject { value, .. } => {
+                    if value_states[value.0 as usize] == OwnershipState::OwnedUnique {
+                        *owned_consume_counts.entry(*value).or_insert(0) += 1;
+                        escaped_vals.insert(*value);
                     }
                 }
                 InstKind::Reset { scrutinee, .. } => {
@@ -880,6 +1024,7 @@ fn rewrite_block_rc(bb: &mut MirBlock, ctx: &RcRewriteCtx<'_>) {
             ctx.value_states,
             ctx.owned_consume_counts,
             &mut seen_consumes,
+            ctx.non_take_loaded_vals,
             ctx.structs,
             ctx.value_types,
         );
@@ -937,17 +1082,53 @@ fn is_store_or_param_defined(insts: &[MirInst], val: ValueId) -> bool {
     })
 }
 
+fn collect_non_take_loaded_values(f: &MirFn) -> FxHashSet<ValueId> {
+    let take_param_slots: FxHashSet<LocalSlot> = f
+        .params
+        .iter()
+        .filter(|p| p.ownership == ParamOwnership::OwnedTake)
+        .map(|p| p.slot)
+        .collect();
+    let mut out = FxHashSet::default();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            if let (Some(res), InstKind::LoadLocal(slot)) = (inst.result, &inst.kind)
+                && !take_param_slots.contains(slot)
+            {
+                out.insert(res);
+            }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let (Some(res), InstKind::Copy(src)) = (inst.result, &inst.kind)
+                    && out.contains(src)
+                    && out.insert(res)
+                {
+                    changed = true;
+                }
+            }
+        }
+    }
+    out
+}
+
 fn collect_extra_consumes(
     kind: &InstKind,
     states: &[OwnershipState],
     totals: &FxHashMap<ValueId, usize>,
     seen: &mut FxHashMap<ValueId, usize>,
+    non_take_loaded_vals: &FxHashSet<ValueId>,
     structs: &FxHashMap<String, Vec<(String, Ty)>>,
     value_types: &[Ty],
 ) -> Vec<(ValueId, Ty, LocalKind)> {
+    let mut out = Vec::new();
     let mut targets = Vec::new();
     match kind {
-        InstKind::CallDirect { args, .. } => {
+        InstKind::CallDirect { args, .. } | InstKind::CallClosure { args, .. } => {
             for &(m, v) in args {
                 if m == ParamOwnership::OwnedTake {
                     targets.push(v);
@@ -962,10 +1143,40 @@ fn collect_extra_consumes(
         InstKind::AllocEnum { fields, .. } | InstKind::Reuse { fields, .. } => {
             targets.extend(fields.iter().copied());
         }
+        InstKind::MakeClosure {
+            is_esc: true,
+            captures,
+            ..
+        } => {
+            for &v in captures {
+                let st = states.get(v.0 as usize).copied();
+                if st == Some(OwnershipState::Borrowed) || non_take_loaded_vals.contains(&v) {
+                    let ty = value_types.get(v.0 as usize).cloned().unwrap_or(Ty::Error);
+                    let lk = local_kind_of(&ty, structs);
+                    if is_droppable_kind(lk) {
+                        out.push((v, ty, lk));
+                    }
+                } else {
+                    targets.push(v);
+                }
+            }
+        }
+        InstKind::MakeDynObject { value, .. } => {
+            let v = *value;
+            let st = states.get(v.0 as usize).copied();
+            if st == Some(OwnershipState::Borrowed) || non_take_loaded_vals.contains(&v) {
+                let ty = value_types.get(v.0 as usize).cloned().unwrap_or(Ty::Error);
+                let lk = local_kind_of(&ty, structs);
+                if is_droppable_kind(lk) {
+                    out.push((v, ty, lk));
+                }
+            } else {
+                targets.push(v);
+            }
+        }
         _ => {}
     }
 
-    let mut out = Vec::new();
     for v in targets {
         if states.get(v.0 as usize).copied() != Some(OwnershipState::OwnedUnique) {
             continue;

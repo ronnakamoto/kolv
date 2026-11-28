@@ -3,10 +3,10 @@
 use std::fmt::Write as _;
 
 use kolv_cap::CapCheckResult;
-use kolv_mir::{ExplainStats, MirFn, MirModule, ParamOwnership, layout_of};
+use kolv_mir::{ExplainStats, MirFn, MirModule, ParamOwnership, c_struct_layout, layout_of};
 use kolv_span::{LineCol, SourceMap};
 use kolv_types::Ty;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 /// Representation classification for one function parameter.
@@ -88,12 +88,30 @@ fn build_fn_report(
         .iter()
         .map(|p| ParamRepr {
             name: p.name.clone(),
-            repr: format_param_repr(p.ownership, &p.ty, &mir.structs),
+            repr: format_param_repr(p.ownership, &p.ty, &mir.structs, &mir.repr_c_structs),
         })
         .collect();
 
     let return_repr = if mf.uses_dps {
-        "DpsOutSlot".to_owned()
+        if let Some(sname) = ty_head_name(&mf.ret_ty)
+            && let Some(c) = c_struct_layout(sname, &mir.structs, &mir.repr_c_structs)
+        {
+            format!(
+                "DpsOutSlot @repr(C) {} ({}B, align {})",
+                mf.ret_ty, c.size, c.align
+            )
+        } else if let Some(last_p) = mf.params.last()
+            && last_p.ownership == ParamOwnership::DestOut
+            && let Some(sname) = ty_head_name(&last_p.ty)
+            && let Some(c) = c_struct_layout(sname, &mir.structs, &mir.repr_c_structs)
+        {
+            format!(
+                "DpsOutSlot @repr(C) {} ({}B, align {})",
+                last_p.ty, c.size, c.align
+            )
+        } else {
+            "DpsOutSlot".to_owned()
+        }
     } else if mf.ret_ty.is_unboxed_scalar() {
         format!("Unboxed {}", mf.ret_ty)
     } else {
@@ -154,11 +172,39 @@ fn build_fn_report(
     }
 }
 
+fn ty_head_name(ty: &Ty) -> Option<&str> {
+    match ty {
+        Ty::Named { name, .. } => Some(name.as_str()),
+        _ => None,
+    }
+}
+
 fn format_param_repr(
     ownership: ParamOwnership,
     ty: &Ty,
     structs: &FxHashMap<String, Vec<(String, Ty)>>,
+    repr_c_structs: &FxHashSet<String>,
 ) -> String {
+    if let Some(sname) = ty_head_name(ty)
+        && let Some(c) = c_struct_layout(sname, structs, repr_c_structs)
+    {
+        return match ownership {
+            ParamOwnership::BorrowIn => {
+                format!("@repr(C) POD {ty} ({}B, align {}) (in)", c.size, c.align)
+            }
+            ParamOwnership::BorrowInout => format!(
+                "@repr(C) POD MutPtr {ty} ({}B, align {}) (inout)",
+                c.size, c.align
+            ),
+            ParamOwnership::OwnedTake => format!(
+                "@repr(C) POD Moved {ty} ({}B, align {}) (take)",
+                c.size, c.align
+            ),
+            ParamOwnership::DestOut => {
+                format!("DpsOutSlot @repr(C) {ty} ({}B, align {})", c.size, c.align)
+            }
+        };
+    }
     let layout = layout_of(ty, structs);
     match ownership {
         ParamOwnership::BorrowIn => {

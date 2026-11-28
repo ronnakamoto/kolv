@@ -118,7 +118,17 @@ fn verify_inst_invariants(
                 }
             }
         }
-        InstKind::AllocStruct { .. } | InstKind::AllocEnum { .. } if f.is_fip => {
+        InstKind::AllocStruct { name, .. } if f.is_fip && !module.repr_c_structs.contains(name) => {
+            errors.push(MirVerifyError {
+                fn_name: f.name.clone(),
+                block: Some(bid),
+                message: format!(
+                    "`@fip` function retains un-reused heap allocation: {:?}",
+                    inst.kind
+                ),
+            });
+        }
+        InstKind::AllocEnum { .. } if f.is_fip => {
             errors.push(MirVerifyError {
                 fn_name: f.name.clone(),
                 block: Some(bid),
@@ -408,11 +418,17 @@ pub(crate) fn collect_inst_uses(kind: &InstKind, out: &mut Vec<ValueId>) {
         | InstKind::ArenaViewEnter { arena: v }
         | InstKind::ArenaViewExit { view: v }
         | InstKind::LexicalHandlerPush { value: v, .. }
+        | InstKind::ClosureEnvLoad { env: v, .. }
         | InstKind::Reset { scrutinee: v, .. } => out.push(*v),
         InstKind::Binary { lhs, rhs, .. }
         | InstKind::IndexProj {
             base: lhs,
             index: rhs,
+            ..
+        }
+        | InstKind::ClosureEnvStore {
+            env: lhs,
+            value: rhs,
             ..
         }
         | InstKind::BoundsCheck {
@@ -456,6 +472,12 @@ pub(crate) fn collect_inst_uses(kind: &InstKind, out: &mut Vec<ValueId>) {
                 out.push(*v);
             }
         }
+        InstKind::CallClosure { callee, args } => {
+            out.push(*callee);
+            for (_, v) in args {
+                out.push(*v);
+            }
+        }
         InstKind::CallDynTrait { receiver, args, .. } => {
             out.push(*receiver);
             for (_, v) in args {
@@ -468,6 +490,7 @@ pub(crate) fn collect_inst_uses(kind: &InstKind, out: &mut Vec<ValueId>) {
         | InstKind::ConstStr(_)
         | InstKind::ConstUnit
         | InstKind::LoadLocal(_)
+        | InstKind::AddrOfLocal(_)
         | InstKind::DestSlot { .. }
         | InstKind::LexicalHandlerPop { .. } => {}
     }

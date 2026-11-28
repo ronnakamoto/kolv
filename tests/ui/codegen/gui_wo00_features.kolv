@@ -1,0 +1,66 @@
+@repr(C)
+struct Vec2:
+    x: F32
+    y: F32
+
+@repr(C)
+struct PodQuad:
+    pos: Vec2
+    w: F32
+    h: F32
+    rgba: U32
+    flags: U8
+
+trait Drawable:
+    fn score(in self) -> Int
+
+impl Drawable for PodQuad:
+    fn score(in self) -> Int:
+        return (self.w + self.h).to_int()
+
+struct BoxCard:
+    w: Int
+    h: Int
+
+impl Drawable for BoxCard:
+    fn score(in self) -> Int:
+        return self.w * self.h
+
+fn make_quad(px: F32, py: F32, w: F32 = 10.0, h: F32 = 5.0) -> PodQuad:
+    return PodQuad(pos: Vec2(x: px, y: py), w: w, h: h, rgba: 42, flags: 3)
+
+fn make_adder(take base: Int) -> esc fn(Int) -> Int:
+    return |delta: Int| base + delta
+
+fn apply_mut(cb: fn(Int) -> ()):
+    cb(4)
+    cb(6)
+
+@export("kolv_gui_wo00_entry")
+fn kolv_gui_wo00_entry() -> Int:
+    let q1 = make_quad(px: 1.0, py: 2.0)
+    let q2 = make_quad(h: 8.0, px: 3.0, py: 4.0, w: 6.0)
+    var quads: Vec[PodQuad] = Vec.new()
+    quads.push(q1)
+    quads.push(q2)
+    quads.push(make_quad(0.0, 0.0, w: 2.0, h: 3.0))
+    quads.push(make_quad(0.0, 0.0, w: 2.0, h: 3.0))
+    quads.push(make_quad(0.0, 0.0, w: 2.0, h: 3.0))
+    let quad_sum = quads[0].pos.x.to_int() + quads[0].w.to_int() + quads[1].h.to_int() + quads[4].w.to_int() + quads.len()
+
+    var acc: Int = 5
+    apply_mut(|d: Int|
+        acc = acc + d
+    )
+
+    let add100 = make_adder(100)
+    let esc_val = add100(23)
+
+    let d1: dyn Drawable = q1
+    let d2: dyn Drawable = BoxCard(w: 3, h: 7)
+    let dyn_items: Vec[dyn Drawable] = [d1, d2]
+    var dyn_sum: Int = 0
+    for i in 0..dyn_items.len():
+        dyn_sum = dyn_sum + dyn_items[i].score()
+
+    return quad_sum + acc + esc_val + dyn_sum

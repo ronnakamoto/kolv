@@ -349,10 +349,12 @@ impl FnBorrowChecker<'_> {
         }
 
         let modes = self.resolve_param_modes(callee);
+        let param_map = self.types.call_arg_params.get(&call_id);
         let mut arg_places: Vec<(PassMode, Place, Span)> = Vec::new();
 
         for (idx, arg) in args.iter().enumerate() {
-            let mode = modes.get(idx).copied().unwrap_or(PassMode::In);
+            let pidx = param_map.and_then(|m| m.get(idx).copied()).unwrap_or(idx);
+            let mode = modes.get(pidx).copied().unwrap_or(PassMode::In);
             let arg_span = self.module.expr(arg.expr).span;
             if mode == PassMode::Inout
                 && let Some(place) = extract_place(self.module, arg.expr)
@@ -412,7 +414,7 @@ impl FnBorrowChecker<'_> {
                     .types
                     .local_types
                     .get(place.root.0 as usize)
-                    .is_some_and(kolv_types::Ty::is_unboxed_scalar);
+                    .is_some_and(|ty| is_unboxed_or_pod(ty, &self.types.repr_c_structs));
                 if !is_unboxed {
                     self.consume_local(place.root, arg_span);
                 }
@@ -464,10 +466,25 @@ impl FnBorrowChecker<'_> {
     }
 
     fn resolve_param_modes(&self, callee: ExprId) -> Vec<PassMode> {
-        if let ExprKind::Path { name, local: None } = &self.module.expr(callee).kind
-            && let Some(sig) = self.types.fn_sigs.get(name)
-        {
-            return sig.params.iter().map(|(_, m, _)| *m).collect();
+        match &self.module.expr(callee).kind {
+            ExprKind::Path { name, local: None } => {
+                if let Some(sig) = self.types.fn_sigs.get(name) {
+                    return sig.params.iter().map(|(_, m, _)| *m).collect();
+                }
+            }
+            ExprKind::Field { base, name } => {
+                if let Some(kolv_types::Ty::Named {
+                    name: self_name, ..
+                }) = self.types.expr_types.get(base.0 as usize)
+                    && let Some(sig) = self
+                        .types
+                        .impl_methods
+                        .get(&(self_name.clone(), name.clone()))
+                {
+                    return sig.params.iter().skip(1).map(|(_, m, _)| *m).collect();
+                }
+            }
+            _ => {}
         }
         if let Some(kolv_types::Ty::Fn { params, .. }) =
             self.types.expr_types.get(callee.0 as usize)
@@ -524,4 +541,9 @@ fn merge_move_states(
                 .or_insert(MoveState::Moved(*span));
         }
     }
+}
+
+fn is_unboxed_or_pod(ty: &kolv_types::Ty, repr_c: &rustc_hash::FxHashSet<String>) -> bool {
+    ty.is_unboxed_scalar()
+        || matches!(ty, kolv_types::Ty::Named { name, .. } if repr_c.contains(name))
 }

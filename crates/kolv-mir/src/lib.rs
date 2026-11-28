@@ -18,9 +18,10 @@ use kolv_span::FileId;
 use kolv_types::{TypecheckResult, typecheck_hir, typecheck_module};
 
 pub use ir::{
-    BlockId, ExternalFnSummary, InstKind, Layout, LocalKind, LocalSlot, LocalSlotInfo, MirBlock,
-    MirFn, MirInst, MirModule, MirParam, MirVtable, ParamOwnership, PassTag, Provenance,
-    Terminator, ValueId, layout_of, local_kind_of,
+    BlockId, CFieldLayout, CStructLayout, ExternalFnSummary, InstKind, Layout, LocalKind,
+    LocalSlot, LocalSlotInfo, MirBlock, MirExternFn, MirFn, MirInst, MirModule, MirParam,
+    MirVtable, ParamOwnership, PassTag, Provenance, Terminator, ValueId, c_struct_layout,
+    layout_of, local_kind_of,
 };
 pub use stats::{ExplainSite, ExplainStats, FnExplainStats};
 pub use verify::{MirVerifyError, verify_module as verify_mir_module};
@@ -128,9 +129,12 @@ fn empty_compile_result(diagnostics: Vec<Diagnostic>) -> MirCompileResult {
     MirCompileResult {
         module: MirModule {
             structs: rustc_hash::FxHashMap::default(),
+            repr_c_structs: rustc_hash::FxHashSet::default(),
             enums: rustc_hash::FxHashMap::default(),
             strings: Vec::new(),
+            traits: rustc_hash::FxHashMap::default(),
             vtables: Vec::new(),
+            extern_fns: Vec::new(),
             functions: Vec::new(),
         },
         stats: ExplainStats::default(),
@@ -266,11 +270,17 @@ mod tests {
                 "Circle".to_owned(),
                 vec![("r".to_owned(), Ty::F64)],
             )]),
+            repr_c_structs: rustc_hash::FxHashSet::default(),
             enums: rustc_hash::FxHashMap::default(),
             strings: Vec::new(),
+            traits: rustc_hash::FxHashMap::default(),
             vtables: Vec::new(),
+            extern_fns: Vec::new(),
             functions: vec![MirFn {
                 name: "draw_circle".to_owned(),
+                export_symbol: None,
+                is_closure: false,
+                closure_capture_tys: Vec::new(),
                 generic_params: Vec::new(),
                 params: Vec::new(),
                 ret_ty: Ty::Unit,

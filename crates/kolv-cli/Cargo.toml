@@ -32,6 +32,10 @@ path = "../../tests/fuzz/fuzz_typecheck.rs"
 name = "diff_backends"
 path = "../../tests/fuzz/diff_backends.rs"
 
+[[test]]
+name = "gui_wo00"
+path = "../../tests/gui_wo00/harness.rs"
+
 [dependencies]
 clap.workspace = true
 kolv-bindgen-py.workspace = true

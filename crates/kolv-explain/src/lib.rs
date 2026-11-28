@@ -107,4 +107,30 @@ fn pop_owned_str(c: in Shared[Capsule[Map[Str, Str]]], k: in Str) -> Str:
         let round: ExplainReport = serde_json::from_str(&json_str).expect("valid json");
         assert_eq!(round, rep);
     }
+
+    #[test]
+    fn explains_repr_c_pod_struct_zero_rc_zero_alloc() {
+        let src = "\
+@repr(C)
+struct PodQuad:
+    x: F32
+    y: F32
+    w: F32
+    h: F32
+    rgba: U32
+    flags: U8
+
+fn quad_area(q: PodQuad) -> F32:
+    return q.w * q.h
+";
+        let rep = explain_source("pod.kolv", src, None);
+        let qa = rep
+            .functions
+            .iter()
+            .find(|f| f.fn_name == "quad_area")
+            .expect("quad_area");
+        assert_eq!(qa.rc_ops, 0);
+        assert_eq!(qa.fresh_allocs, 0);
+        assert!(qa.params[0].repr.contains("@repr(C)"), "{:?}", qa.params);
+    }
 }

@@ -43,7 +43,11 @@ private def auditedTheorems : List Name :=
     `KolvCore.defer_runs_at_lexical_exit,
     `KolvCore.no_non_atomic_rc_data_race,
     `KolvCore.capsule_lock_return_detach_sound,
-    `KolvCore.local_inc_preserves_drf
+    `KolvCore.local_inc_preserves_drf,
+    `KolvCore.reprC_pod_zero_rc,
+    `KolvCore.reprC_pod_fields_owned,
+    `KolvCore.esc_closure_env_preserves_acyclic,
+    `KolvCore.dyn_box_preserves_acyclic
   ]
 
 def main : IO Unit := do

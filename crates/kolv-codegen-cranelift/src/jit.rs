@@ -61,24 +61,34 @@ impl fmt::Debug for JitEngine {
 impl JitEngine {
     /// Compiles and links `mir` into host memory alongside runtime C-ABI symbols.
     pub fn compile(mir: &MirModule) -> Result<Self, CodegenError> {
+        Self::compile_with_symbols(mir, &[])
+    }
+
+    /// Compiles and links `mir` into host memory with additional host FFI symbols.
+    pub fn compile_with_symbols(
+        mir: &MirModule,
+        extra_syms: &[(&str, *const u8)],
+    ) -> Result<Self, CodegenError> {
         let mut builder =
             JITBuilder::with_flags(&[("opt_level", "speed")], default_libcall_names())?;
         register_runtime_symbols(&mut builder);
+        builder.symbols(extra_syms.iter().copied());
 
         let mut module = JITModule::new(builder);
-        let (fn_ids, _) = lower_mir_module(&mut module, mir, false)?;
+        let (mut fn_ids, _) = lower_mir_module(&mut module, mir, false)?;
         module.finalize_definitions()?;
 
-        let fn_metas = mir
-            .functions
-            .iter()
-            .map(|f| {
-                (
-                    f.name.clone(),
-                    (f.params.len(), f.ret_ty.clone(), is_void_return(f)),
-                )
-            })
-            .collect();
+        let mut fn_metas = FxHashMap::default();
+        for f in &mir.functions {
+            let meta = (f.params.len(), f.ret_ty.clone(), is_void_return(f));
+            fn_metas.insert(f.name.clone(), meta.clone());
+            if let Some(sym) = &f.export_symbol {
+                if let Some(&fid) = fn_ids.get(&f.name) {
+                    fn_ids.insert(sym.clone(), fid);
+                }
+                fn_metas.insert(sym.clone(), meta);
+            }
+        }
 
         Ok(Self {
             module,

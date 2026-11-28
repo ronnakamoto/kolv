@@ -193,4 +193,44 @@ theorem esc_closure_value_only_capture
     have hsafe : capItemEscapable c = true := hcap c hc
     cases c <;> simp [capItemEscapable] at hsafe ⊢
 
+def isPodScalarTy : Ty → Bool
+  | .int | .float64 | .bool | .unit | .id_ _ => true
+  | _ => false
+
+structure ReprCStruct where
+  fields : List Ty
+
+def isValidReprC (s : ReprCStruct) : Bool :=
+  s.fields.all isPodScalarTy
+
+def tyNeedsRc (t : Ty) : Bool :=
+  !isPodScalarTy t
+
+def reprCRcOpsList : List Ty → Nat
+  | [] => 0
+  | t :: rest => (if tyNeedsRc t then 1 else 0) + reprCRcOpsList rest
+
+def reprCRcOps (s : ReprCStruct) : Nat :=
+  reprCRcOpsList s.fields
+
+private theorem reprCRcOpsList_zero (fs : List Ty) (h : fs.all isPodScalarTy = true) :
+    reprCRcOpsList fs = 0 := by
+  induction fs with
+  | nil => rfl
+  | cons hd tl ih =>
+    simp only [List.all_cons, Bool.and_eq_true] at h
+    simp [reprCRcOpsList, tyNeedsRc, h.1]
+    exact ih h.2
+
+theorem reprC_pod_zero_rc (s : ReprCStruct) (h : isValidReprC s = true) :
+    reprCRcOps s = 0 :=
+  reprCRcOpsList_zero s.fields h
+
+theorem reprC_pod_fields_owned (s : ReprCStruct) (h : isValidReprC s = true) :
+    ∀ t ∈ s.fields, isOwnedValueTy t = true := by
+  intro t ht
+  unfold isValidReprC at h
+  have hpod : isPodScalarTy t = true := List.all_eq_true.mp h t ht
+  cases t <;> simp [isPodScalarTy, isOwnedValueTy] at hpod ⊢
+
 end KolvCore

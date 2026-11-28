@@ -2,7 +2,7 @@
 
 use kolv_span::Span;
 use kolv_types::Ty;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ir::{
     BlockId, InstKind, LocalSlot, LocalSlotInfo, MirBlock, MirFn, MirInst, MirModule, MirParam,
@@ -19,12 +19,30 @@ pub fn run_dps_and_trmc(module: &mut MirModule) {
     }
 
     for f in &mut module.functions {
+        let ret_head = ty_head_name(&f.ret_ty);
         if !f.uses_trmc
-            && structs.contains_key(&ty_head_name(&f.ret_ty))
-            && layout_of(&f.ret_ty, &structs).size > 16
-            && let Some(orig_ret) = apply_dps_callee(f, &structs)
+            && !f.is_closure
+            && structs.contains_key(&ret_head)
+            && (module.repr_c_structs.contains(&ret_head)
+                || layout_of(&f.ret_ty, &structs).size > 16)
+            && let Some(orig_ret) = apply_dps_callee(f, &structs, &module.repr_c_structs)
         {
             dps_callees.insert(f.name.clone(), orig_ret);
+        }
+    }
+
+    for ext in &mut module.extern_fns {
+        let ret_head = ty_head_name(&ext.ret_ty);
+        let needs_dps = module.repr_c_structs.contains(&ret_head)
+            || (!ext.is_c_abi
+                && structs.contains_key(&ret_head)
+                && layout_of(&ext.ret_ty, &structs).size > 16);
+        if needs_dps {
+            let orig_ret = ext.ret_ty.clone();
+            ext.uses_dps = true;
+            ext.params.push((ParamOwnership::DestOut, orig_ret.clone()));
+            ext.ret_ty = Ty::Unit;
+            dps_callees.insert(ext.name.clone(), orig_ret);
         }
     }
 
@@ -326,8 +344,13 @@ fn extract_unique_alloc_struct_plan(
         })
 }
 
-fn apply_dps_callee(f: &mut MirFn, structs: &FxHashMap<String, Vec<(String, Ty)>>) -> Option<Ty> {
+fn apply_dps_callee(
+    f: &mut MirFn,
+    structs: &FxHashMap<String, Vec<(String, Ty)>>,
+    repr_c_structs: &FxHashSet<String>,
+) -> Option<Ty> {
     let orig_ret = f.ret_ty.clone();
+    let is_repr_c = repr_c_structs.contains(&ty_head_name(&orig_ret));
     let dest_slot = LocalSlot(f.locals.len() as u32);
     f.locals.push(LocalSlotInfo {
         slot: dest_slot,
@@ -346,7 +369,11 @@ fn apply_dps_callee(f: &mut MirFn, structs: &FxHashMap<String, Vec<(String, Ty)>
     let mut did_rewrite = false;
     for bidx in 0..f.blocks.len() {
         if let Terminator::Return(Some(ret_val)) = f.blocks[bidx].term {
-            let alloc_plan = extract_unique_alloc_struct_plan(f, bidx, ret_val, structs);
+            let alloc_plan = if is_repr_c {
+                None
+            } else {
+                extract_unique_alloc_struct_plan(f, bidx, ret_val, structs)
+            };
             let fallback_span = f.blocks[bidx]
                 .insts
                 .last()
@@ -428,6 +455,7 @@ fn count_value_uses(f: &MirFn, target: ValueId) -> usize {
                 | InstKind::ConstStr(_)
                 | InstKind::ConstUnit
                 | InstKind::LoadLocal(_)
+                | InstKind::AddrOfLocal(_)
                 | InstKind::DestSlot { .. }
                 | InstKind::LexicalHandlerPop { .. } => 0,
                 InstKind::Copy(v)
@@ -437,6 +465,7 @@ fn count_value_uses(f: &MirFn, target: ValueId) -> usize {
                 | InstKind::DestFieldAddr { base: v, .. }
                 | InstKind::DestLoad(v)
                 | InstKind::Reset { scrutinee: v, .. }
+                | InstKind::ClosureEnvLoad { env: v, .. }
                 | InstKind::MakeDynObject { value: v, .. }
                 | InstKind::RcIncLocal(v)
                 | InstKind::RcDecLocal(v)
@@ -450,6 +479,9 @@ fn count_value_uses(f: &MirFn, target: ValueId) -> usize {
                 InstKind::Binary { lhs: a, rhs: b, .. }
                 | InstKind::IndexProj {
                     base: a, index: b, ..
+                }
+                | InstKind::ClosureEnvStore {
+                    env: a, value: b, ..
                 }
                 | InstKind::DestWrite {
                     dest: a, value: b, ..
@@ -479,6 +511,10 @@ fn count_value_uses(f: &MirFn, target: ValueId) -> usize {
                 }
                 InstKind::CallDirect { args, .. } => {
                     args.iter().filter(|(_, v)| *v == target).count()
+                }
+                InstKind::CallClosure { callee, args } => {
+                    usize::from(*callee == target)
+                        + args.iter().filter(|(_, v)| *v == target).count()
                 }
                 InstKind::CallDynTrait { receiver, args, .. } => {
                     usize::from(*receiver == target)
@@ -667,9 +703,20 @@ fn replace_val_in_inst(kind: &mut InstKind, old: ValueId, new: ValueId) {
         | InstKind::FieldProj { base: v, .. }
         | InstKind::DestFieldAddr { base: v, .. }
         | InstKind::DestLoad(v)
+        | InstKind::ClosureEnvLoad { env: v, .. }
         | InstKind::MakeDynObject { value: v, .. }
         | InstKind::Reset { scrutinee: v, .. } => sub(v),
+        InstKind::ClosureEnvStore { env, value, .. } => {
+            sub(env);
+            sub(value);
+        }
         InstKind::CallDirect { args, .. } => {
+            for (_, v) in args {
+                sub(v);
+            }
+        }
+        InstKind::CallClosure { callee, args } => {
+            sub(callee);
             for (_, v) in args {
                 sub(v);
             }

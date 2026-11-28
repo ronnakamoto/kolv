@@ -3,7 +3,7 @@
 use cranelift_codegen::ir::{AbiParam, Signature, Type, types};
 use cranelift_codegen::isa::CallConv;
 use cranelift_module::{FuncId, Linkage, Module};
-use kolv_mir::{MirFn, MirModule};
+use kolv_mir::{CStructLayout, MirExternFn, MirFn, MirModule, c_struct_layout};
 use kolv_types::Ty;
 use rustc_hash::FxHashMap;
 
@@ -13,6 +13,7 @@ use crate::CodegenError;
 #[derive(Debug, Clone, Default)]
 pub struct ModuleLayouts {
     structs: FxHashMap<String, Vec<String>>,
+    repr_c: FxHashMap<String, CStructLayout>,
     enums: FxHashMap<String, EnumLayout>,
 }
 
@@ -50,11 +51,50 @@ impl ModuleLayouts {
             })
             .collect();
 
-        Self { structs, enums }
+        let repr_c = mir
+            .repr_c_structs
+            .iter()
+            .filter_map(|name| {
+                c_struct_layout(name, &mir.structs, &mir.repr_c_structs)
+                    .map(|lay| (name.clone(), lay))
+            })
+            .collect();
+
+        Self {
+            structs,
+            repr_c,
+            enums,
+        }
     }
 
     pub fn is_struct_ty(&self, ty: &Ty) -> bool {
         ty_head_name(ty).is_some_and(|n| self.structs.contains_key(n))
+    }
+
+    pub fn is_repr_c(&self, name: &str) -> bool {
+        self.repr_c.contains_key(name)
+    }
+
+    pub fn repr_c_layout(&self, name: &str) -> Option<&CStructLayout> {
+        self.repr_c.get(name)
+    }
+
+    pub fn elem_layout(&self, ty: &Ty) -> (i64, i64) {
+        match ty {
+            Ty::Unit | Ty::Bool | Ty::U8 | Ty::I8 => (1, 1),
+            Ty::U16 | Ty::I16 => (2, 2),
+            Ty::U32 | Ty::I32 | Ty::F32 => (4, 4),
+            Ty::Named { name, args } if args.is_empty() => {
+                self.repr_c.get(name).map_or((8, 8), |c| {
+                    (i64::from(c.size.max(1)), i64::from(c.align.max(1)))
+                })
+            }
+            _ => (8, 8),
+        }
+    }
+
+    pub fn elem_size_for_ty(&self, ty: &Ty) -> i64 {
+        self.elem_layout(ty).0
     }
 
     pub fn struct_field_count(&self, struct_name: &str) -> usize {
@@ -148,6 +188,35 @@ pub fn elem_size_for_ty(ty: &Ty) -> i64 {
     }
 }
 
+/// Maps a semantic Kolv type to its C ABI Cranelift IR parameter/return type.
+pub fn clif_ffi_type_for_ty(ty: &Ty, ptr_ty: Type) -> Type {
+    match ty {
+        Ty::Bool | Ty::U8 | Ty::I8 => types::I8,
+        Ty::U16 | Ty::I16 => types::I16,
+        Ty::U32 | Ty::I32 => types::I32,
+        Ty::F32 => types::F32,
+        Ty::F64 => types::F64,
+        _ => ptr_ty,
+    }
+}
+
+/// Builds the Cranelift [`Signature`] for an external C or imported Kolv function.
+pub fn build_extern_signature(ext: &MirExternFn, call_conv: CallConv, ptr_ty: Type) -> Signature {
+    let mut sig = Signature::new(call_conv);
+    let ty_map = if ext.is_c_abi {
+        clif_ffi_type_for_ty
+    } else {
+        clif_type_for_ty
+    };
+    for (_, pty) in &ext.params {
+        sig.params.push(AbiParam::new(ty_map(pty, ptr_ty)));
+    }
+    if !(ext.uses_dps || matches!(ext.ret_ty, Ty::Unit)) {
+        sig.returns.push(AbiParam::new(ty_map(&ext.ret_ty, ptr_ty)));
+    }
+    sig
+}
+
 pub fn is_void_return(f: &MirFn) -> bool {
     f.uses_dps || matches!(f.ret_ty, Ty::Unit)
 }
@@ -155,13 +224,22 @@ pub fn is_void_return(f: &MirFn) -> bool {
 /// Builds the native Cranelift [`Signature`] for `f` (including any `DestOut` DPS slot).
 pub fn build_fn_signature(f: &MirFn, call_conv: CallConv, ptr_ty: Type) -> Signature {
     let mut sig = Signature::new(call_conv);
+    let is_c_export = f.export_symbol.is_some();
     for p in &f.params {
-        sig.params
-            .push(AbiParam::new(clif_type_for_ty(&p.ty, ptr_ty)));
+        let abi_ty = if is_c_export {
+            clif_ffi_type_for_ty(&p.ty, ptr_ty)
+        } else {
+            clif_type_for_ty(&p.ty, ptr_ty)
+        };
+        sig.params.push(AbiParam::new(abi_ty));
     }
     if !is_void_return(f) {
-        sig.returns
-            .push(AbiParam::new(clif_type_for_ty(&f.ret_ty, ptr_ty)));
+        let ret_ty = if is_c_export {
+            clif_ffi_type_for_ty(&f.ret_ty, ptr_ty)
+        } else {
+            clif_type_for_ty(&f.ret_ty, ptr_ty)
+        };
+        sig.returns.push(AbiParam::new(ret_ty));
     }
     sig
 }

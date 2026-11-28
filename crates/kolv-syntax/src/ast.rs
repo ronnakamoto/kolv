@@ -96,6 +96,47 @@ impl Attribute {
     pub fn name(&self) -> Option<SyntaxToken> {
         first_ident(&self.syntax)
     }
+
+    pub fn string_arg(&self) -> Option<String> {
+        let arg_list = self
+            .syntax
+            .children()
+            .into_iter()
+            .find(|c| c.kind() == SyntaxKind::ArgList)?;
+        for arg in arg_list.children() {
+            for expr in arg.children() {
+                if let Some(tok) = expr
+                    .tokens()
+                    .into_iter()
+                    .find(|t| t.kind() == SyntaxKind::StringLit)
+                {
+                    let raw = tok.text();
+                    let unquoted = raw
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .unwrap_or(raw);
+                    return Some(unquoted.to_owned());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn ident_arg(&self) -> Option<String> {
+        let arg_list = self
+            .syntax
+            .children()
+            .into_iter()
+            .find(|c| c.kind() == SyntaxKind::ArgList)?;
+        for arg in arg_list.children() {
+            for expr in arg.children() {
+                if let Some(tok) = first_ident(&expr) {
+                    return Some(tok.text().to_owned());
+                }
+            }
+        }
+        None
+    }
 }
 
 impl FnDecl {
@@ -123,6 +164,30 @@ impl FnDecl {
         self.attributes()
             .into_iter()
             .any(|attr| attr.name().is_some_and(|t| t.text() == "py_export"))
+    }
+
+    pub fn is_extern(&self) -> bool {
+        self.attributes()
+            .into_iter()
+            .any(|attr| attr.name().is_some_and(|t| t.text() == "extern"))
+    }
+
+    pub fn extern_symbol(&self) -> Option<String> {
+        let attr = self
+            .attributes()
+            .into_iter()
+            .find(|a| a.name().is_some_and(|t| t.text() == "extern"))?;
+        attr.string_arg()
+            .or_else(|| self.name().map(|t| t.text().to_owned()))
+    }
+
+    pub fn export_symbol(&self) -> Option<String> {
+        let attr = self
+            .attributes()
+            .into_iter()
+            .find(|a| a.name().is_some_and(|t| t.text() == "export"))?;
+        attr.string_arg()
+            .or_else(|| self.name().map(|t| t.text().to_owned()))
     }
 
     pub fn is_pub(&self) -> bool {
@@ -194,6 +259,17 @@ impl BundleArm {
 impl StructDecl {
     pub fn name(&self) -> Option<SyntaxToken> {
         first_ident(&self.syntax)
+    }
+
+    pub fn attributes(&self) -> Vec<Attribute> {
+        children_of(&self.syntax)
+    }
+
+    pub fn is_repr_c(&self) -> bool {
+        self.attributes().into_iter().any(|attr| {
+            attr.name().is_some_and(|t| t.text() == "repr")
+                && attr.ident_arg().as_deref() == Some("C")
+        })
     }
 
     pub fn fields(&self) -> Vec<FieldDecl> {

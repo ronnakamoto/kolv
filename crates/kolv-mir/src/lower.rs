@@ -2,17 +2,17 @@
 
 use kolv_cap::{CapCheckResult, CapsuleReturnKind, FnSafetySummary};
 use kolv_hir::{
-    AssignOp, BinaryOp, ExprId, ExprKind, HirFn, HirModule, Literal, LocalId, ModuleInterface,
-    PatId, PatKind, StmtId, StmtKind, TypeExpr, UnaryOp,
+    AssignOp, BinaryOp, ExprId, ExprKind, FnId, HirFn, HirModule, Literal, LocalId,
+    ModuleInterface, PatId, PatKind, StmtId, StmtKind, TypeExpr, UnaryOp,
 };
 use kolv_span::Span;
 use kolv_syntax::PassMode;
 use kolv_types::{Ty, TypecheckResult};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ir::{
-    BlockId, InstKind, LocalSlot, LocalSlotInfo, MirBlock, MirFn, MirInst, MirModule, MirParam,
-    ParamOwnership, PassTag, Provenance, Terminator, ValueId, local_kind_of,
+    BlockId, InstKind, LocalSlot, LocalSlotInfo, MirBlock, MirExternFn, MirFn, MirInst, MirModule,
+    MirParam, ParamOwnership, PassTag, Provenance, Terminator, ValueId, local_kind_of,
 };
 
 struct DeferFrame {
@@ -21,6 +21,7 @@ struct DeferFrame {
 }
 
 /// Lowers a verified [`HirModule`] into initial SSA MIR before optimization passes.
+#[allow(clippy::too_many_lines)]
 pub fn lower_hir_to_mir(
     module: &HirModule,
     imports: &[&ModuleInterface],
@@ -33,6 +34,59 @@ pub fn lower_hir_to_mir(
         collect_iface_types(imp, &mut structs, &mut enums);
     }
     collect_module_types(module, &mut structs, &mut enums);
+
+    let mut impl_fn_self: FxHashMap<FnId, String> = FxHashMap::default();
+    for im in &module.impls {
+        if let Ty::Named { name, .. } = resolve_type_expr(&im.self_ty, &[]) {
+            for &fid in &im.methods {
+                impl_fn_self.insert(fid, name.clone());
+            }
+        }
+    }
+    let mut trait_fn_ids: FxHashSet<FnId> = FxHashSet::default();
+    for tr in &module.traits {
+        for &fid in &tr.methods {
+            trait_fn_ids.insert(fid);
+        }
+    }
+
+    let traits: FxHashMap<String, Vec<String>> = types
+        .traits
+        .iter()
+        .map(|(name, ms)| (name.clone(), ms.iter().map(|m| m.name.clone()).collect()))
+        .collect();
+
+    let mut extern_fns = Vec::new();
+    for func in &module.functions {
+        if let Some(symbol) = &func.extern_symbol {
+            let params = func
+                .params
+                .iter()
+                .map(|p| {
+                    let pty = types
+                        .local_types
+                        .get(p.local.0 as usize)
+                        .cloned()
+                        .filter(|t| !matches!(t, Ty::Error))
+                        .or_else(|| p.ty.as_ref().map(|t| resolve_type_expr(t, &[])))
+                        .unwrap_or(Ty::Int);
+                    (ParamOwnership::from(p.mode), pty)
+                })
+                .collect();
+            let ret_ty = func
+                .ret_ty
+                .as_ref()
+                .map_or(Ty::Unit, |t| resolve_type_expr(t, &[]));
+            extern_fns.push(MirExternFn {
+                name: func.name.clone(),
+                symbol: symbol.clone(),
+                params,
+                ret_ty,
+                uses_dps: false,
+                is_c_abi: true,
+            });
+        }
+    }
 
     let empty_summary = FnSafetySummary {
         fn_name: String::new(),
@@ -48,11 +102,16 @@ pub fn lower_hir_to_mir(
 
     let mut strings = Vec::new();
     let mut string_map = FxHashMap::default();
+    let mut lifted_closures = Vec::new();
+    let mut fnref_trampolines = FxHashMap::default();
     let mut functions = Vec::new();
     for func in &module.functions {
-        if func.body.is_none() {
+        if func.body.is_none() || trait_fn_ids.contains(&func.id) {
             continue;
         }
+        let qualified_name = impl_fn_self
+            .get(&func.id)
+            .map_or_else(|| func.name.clone(), |s| format!("{s}.{}", func.name));
         let sum = safety
             .fn_summaries
             .get(&func.name)
@@ -65,16 +124,85 @@ pub fn lower_hir_to_mir(
             structs: &structs,
             strings: &mut strings,
             string_map: &mut string_map,
+            lifted_closures: &mut lifted_closures,
+            fnref_trampolines: &mut fnref_trampolines,
         };
-        functions.push(FnBuilder::lower_fn(ctx, func));
+        functions.push(FnBuilder::lower_fn(ctx, func, qualified_name));
     }
+    functions.extend(lifted_closures);
+    collect_referenced_imported_fns(imports, &functions, &mut extern_fns);
 
     MirModule {
         structs,
+        repr_c_structs: types.repr_c_structs.clone(),
         enums,
         strings,
+        traits,
         vtables: Vec::new(),
+        extern_fns,
         functions,
+    }
+}
+
+fn collect_referenced_imported_fns(
+    imports: &[&ModuleInterface],
+    functions: &[MirFn],
+    extern_fns: &mut Vec<MirExternFn>,
+) {
+    if imports.is_empty() {
+        return;
+    }
+    let local_names: FxHashSet<&str> = functions.iter().map(|f| f.name.as_str()).collect();
+    let mut seen_externs: FxHashSet<String> = extern_fns.iter().map(|e| e.name.clone()).collect();
+    let mut referenced: FxHashSet<&str> = FxHashSet::default();
+    for f in functions {
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let InstKind::CallDirect { callee, .. } = &inst.kind
+                    && !local_names.contains(callee.as_str())
+                    && !seen_externs.contains(callee.as_str())
+                {
+                    referenced.insert(callee.as_str());
+                }
+            }
+        }
+    }
+    if referenced.is_empty() {
+        return;
+    }
+    for imp in imports {
+        for sig in &imp.functions {
+            if !referenced.contains(sig.name.as_str()) || !seen_externs.insert(sig.name.clone()) {
+                continue;
+            }
+            let gps: Vec<String> = sig.generic_params.iter().map(|g| g.name.clone()).collect();
+            let params = sig
+                .params
+                .iter()
+                .map(|(_, mode, ty)| {
+                    let pty = ty.as_ref().map_or(Ty::Int, |t| resolve_type_expr(t, &gps));
+                    (ParamOwnership::from(*mode), pty)
+                })
+                .collect();
+            let ret_ty = sig
+                .ret_ty
+                .as_ref()
+                .map_or(Ty::Unit, |t| resolve_type_expr(t, &gps));
+            let is_c_abi = sig.extern_symbol.is_some() || sig.export_symbol.is_some();
+            let symbol = sig
+                .extern_symbol
+                .clone()
+                .or_else(|| sig.export_symbol.clone())
+                .unwrap_or_else(|| sig.name.clone());
+            extern_fns.push(MirExternFn {
+                name: sig.name.clone(),
+                symbol,
+                params,
+                ret_ty,
+                uses_dps: false,
+                is_c_abi,
+            });
+        }
     }
 }
 
@@ -86,10 +214,17 @@ struct LowerCtx<'a> {
     structs: &'a FxHashMap<String, Vec<(String, Ty)>>,
     strings: &'a mut Vec<String>,
     string_map: &'a mut FxHashMap<String, u32>,
+    lifted_closures: &'a mut Vec<MirFn>,
+    fnref_trampolines: &'a mut FxHashMap<(String, String), String>,
 }
+
+type CaptureEnvMap = (LocalSlot, FxHashMap<LocalId, (u32, bool)>);
 
 struct FnBuilder<'a> {
     ctx: LowerCtx<'a>,
+    fn_name: String,
+    ret_ty: Ty,
+    capture_env: Option<CaptureEnvMap>,
     blocks: Vec<MirBlock>,
     cur_bb: BlockId,
     locals: Vec<LocalSlotInfo>,
@@ -103,7 +238,7 @@ struct FnBuilder<'a> {
 }
 
 impl<'a> FnBuilder<'a> {
-    fn lower_fn(ctx: LowerCtx<'a>, func: &HirFn) -> MirFn {
+    fn lower_fn(ctx: LowerCtx<'a>, func: &HirFn, fn_name: String) -> MirFn {
         let gps: Vec<String> = func.generic_params.iter().map(|g| g.name.clone()).collect();
         let ret_ty = func
             .ret_ty
@@ -113,6 +248,9 @@ impl<'a> FnBuilder<'a> {
         let entry = BlockId(0);
         let mut b = Self {
             ctx,
+            fn_name: fn_name.clone(),
+            ret_ty: ret_ty.clone(),
+            capture_env: None,
             blocks: vec![MirBlock {
                 id: entry,
                 label: "entry".to_owned(),
@@ -158,17 +296,21 @@ impl<'a> FnBuilder<'a> {
             .and_then(|body| b.lower_stmt_list(body, func.span));
 
         if !b.terminated {
+            let coerced_tail = tail_val.map(|v| b.coerce_if_dyn(v, &ret_ty, func.span));
             b.emit_scope_cleanups(func.span);
             let ret_val = if ret_ty == Ty::Unit {
                 None
             } else {
-                Some(tail_val.unwrap_or_else(|| b.emit_unit_for_ty(&ret_ty, func.span)))
+                Some(coerced_tail.unwrap_or_else(|| b.emit_unit_for_ty(&ret_ty, func.span)))
             };
             b.finish_term(Terminator::Return(ret_val));
         }
 
         MirFn {
-            name: func.name.clone(),
+            name: fn_name,
+            export_symbol: func.export_symbol.clone(),
+            is_closure: false,
+            closure_capture_tys: Vec::new(),
             generic_params: gps,
             params,
             ret_ty,
@@ -447,15 +589,29 @@ impl<'a> FnBuilder<'a> {
     fn lower_single_stmt(&mut self, sid: StmtId) -> Option<ValueId> {
         let stmt = self.ctx.module.stmt(sid);
         match &stmt.kind {
-            StmtKind::Let { pat, init, .. } => {
-                let val = self.lower_expr(*init);
-                let ty = self.value_ty(val).clone();
+            StmtKind::Let { pat, ty, init, .. } => {
+                let mut val = self.lower_expr(*init);
+                let expected = match &self.ctx.module.pat(*pat).kind {
+                    PatKind::Bind { local, .. } => {
+                        self.ctx.types.local_types.get(local.0 as usize).cloned()
+                    }
+                    _ => None,
+                }
+                .or_else(|| ty.as_ref().map(|t| resolve_type_expr(t, &[])));
+                if let Some(exp) = expected {
+                    val = self.coerce_if_dyn(val, &exp, stmt.span);
+                }
+                let val_ty = self.value_ty(val).clone();
                 let mut unused = Vec::new();
-                self.bind_pattern(*pat, val, &ty, &mut unused, stmt.span);
+                self.bind_pattern(*pat, val, &val_ty, &mut unused, stmt.span);
                 None
             }
             StmtKind::Return { expr } => {
-                let val = expr.map(|e| self.lower_expr(e));
+                let val = expr.map(|e| {
+                    let v = self.lower_expr(e);
+                    let rt = self.ret_ty.clone();
+                    self.coerce_if_dyn(v, &rt, stmt.span)
+                });
                 self.emit_scope_cleanups(stmt.span);
                 self.finish_term(Terminator::Return(val));
                 None
@@ -495,6 +651,7 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn lower_assign(&mut self, op: AssignOp, target: ExprId, value: ExprId, span: Span) {
         let rhs_val = self.lower_expr(value);
         let rhs_ty = self.value_ty(rhs_val).clone();
@@ -561,6 +718,47 @@ impl<'a> FnBuilder<'a> {
             local: Some(lid), ..
         } = &self.ctx.module.expr(target).kind
         {
+            if !self.hir_to_slot.contains_key(lid)
+                && let Some((env_slot, caps)) = &self.capture_env
+                && let Some(&(cap_idx, true)) = caps.get(lid)
+            {
+                let env_s = *env_slot;
+                let env = self.emit_val(
+                    Ty::Named {
+                        name: "RawPtr".to_owned(),
+                        args: Vec::new(),
+                    },
+                    InstKind::LoadLocal(env_s),
+                    span,
+                    Provenance::new(PassTag::Lowering, "load closure env for store"),
+                );
+                let final_v = if op == AssignOp::Assign {
+                    rhs_val
+                } else {
+                    let cur = self.emit_val(
+                        rhs_ty.clone(),
+                        InstKind::ClosureEnvLoad {
+                            env,
+                            index: cap_idx,
+                            by_ref: true,
+                        },
+                        span,
+                        Provenance::new(PassTag::Lowering, "load captured compound lhs"),
+                    );
+                    apply_assign_op(self, op, cur, rhs_val, &rhs_ty, span)
+                };
+                self.emit_void(
+                    Ty::Unit,
+                    InstKind::ClosureEnvStore {
+                        env,
+                        index: cap_idx,
+                        value: final_v,
+                    },
+                    span,
+                    Provenance::new(PassTag::Lowering, "store captured local"),
+                );
+                return;
+            }
             let slot = self.ensure_local_slot(*lid, &rhs_ty);
             let final_v = if op == AssignOp::Assign {
                 rhs_val
@@ -777,6 +975,7 @@ impl<'a> FnBuilder<'a> {
         self.switch_to(exit_bb);
     }
 
+    #[allow(clippy::too_many_lines)]
     fn lower_expr(&mut self, id: ExprId) -> ValueId {
         let expr = self.ctx.module.expr(id);
         let ty = self.expr_ty(id);
@@ -835,10 +1034,30 @@ impl<'a> FnBuilder<'a> {
             }
             ExprKind::Index { base, args } => self.lower_index_expr(*base, args, ty, span),
             ExprKind::Tuple(elems) | ExprKind::List(elems) => {
+                let elem_hint = match &ty {
+                    Ty::Named { name, args } if matches!(name.as_str(), "Vec" | "Slice") => {
+                        args.first().cloned()
+                    }
+                    _ => None,
+                };
+                let tuple_hints = match &ty {
+                    Ty::Tuple(ts) => Some(ts.clone()),
+                    _ => None,
+                };
                 let fields = elems
                     .iter()
                     .enumerate()
-                    .map(|(i, e)| (format!("_{i}"), self.lower_expr(*e)))
+                    .map(|(i, e)| {
+                        let mut ev = self.lower_expr(*e);
+                        if let Some(et) = &elem_hint {
+                            ev = self.coerce_if_dyn(ev, et, span);
+                        } else if let Some(ts) = &tuple_hints
+                            && let Some(et) = ts.get(i)
+                        {
+                            ev = self.coerce_if_dyn(ev, et, span);
+                        }
+                        (format!("_{i}"), ev)
+                    })
                     .collect();
                 self.emit_val(
                     ty,
@@ -861,7 +1080,7 @@ impl<'a> FnBuilder<'a> {
                 then_stmts,
                 elifs,
                 else_stmts,
-            } => self.lower_if(*cond, then_stmts, elifs, else_stmts.as_deref(), ty, span),
+            } => self.lower_if(*cond, then_stmts, elifs, else_stmts.as_deref(), &ty, span),
             ExprKind::Match { scrutinee, arms } => self.lower_match(*scrutinee, arms, &ty, span),
             ExprKind::Range { .. } | ExprKind::Error => self.emit_unit(span),
         }
@@ -875,6 +1094,31 @@ impl<'a> FnBuilder<'a> {
         span: Span,
     ) -> ValueId {
         if let Some(lid) = local {
+            if !self.hir_to_slot.contains_key(&lid)
+                && let Some((env_slot, caps)) = &self.capture_env
+                && let Some(&(cap_idx, by_ref)) = caps.get(&lid)
+            {
+                let env_s = *env_slot;
+                let env = self.emit_val(
+                    Ty::Named {
+                        name: "RawPtr".to_owned(),
+                        args: Vec::new(),
+                    },
+                    InstKind::LoadLocal(env_s),
+                    span,
+                    Provenance::new(PassTag::Lowering, "load closure env"),
+                );
+                return self.emit_val(
+                    ty,
+                    InstKind::ClosureEnvLoad {
+                        env,
+                        index: cap_idx,
+                        by_ref,
+                    },
+                    span,
+                    Provenance::new(PassTag::Lowering, format!("load capture `{name}`")),
+                );
+            }
             let slot = self.ensure_local_slot(lid, &ty);
             self.emit_val(
                 ty,
@@ -893,6 +1137,25 @@ impl<'a> FnBuilder<'a> {
                 },
                 span,
                 Provenance::new(PassTag::Lowering, "unit enum constructor"),
+            )
+        } else if let Ty::Fn {
+            params,
+            ret,
+            is_esc,
+        } = &ty
+            && self.ctx.types.fn_sigs.contains_key(name)
+        {
+            let tramp_name = self.ensure_fnref_trampoline(name, params, ret, span);
+            let is_esc = *is_esc;
+            self.emit_val(
+                ty,
+                InstKind::MakeClosure {
+                    fn_name: tramp_name,
+                    is_esc,
+                    captures: Vec::new(),
+                },
+                span,
+                Provenance::new(PassTag::Lowering, format!("fnref closure `{name}`")),
             )
         } else {
             self.emit_val(
@@ -1028,7 +1291,7 @@ impl FnBuilder<'_> {
         }
 
         if let ExprKind::Path { name, local: None } = &self.ctx.module.expr(callee).kind {
-            return self.lower_named_call(name, args, ty, span);
+            return self.lower_named_call(call_id, name, args, ty, span);
         }
 
         if let ExprKind::Field { base, name } = &self.ctx.module.expr(callee).kind {
@@ -1036,36 +1299,263 @@ impl FnBuilder<'_> {
         }
 
         let callee_val = self.lower_expr(callee);
+        let fn_params = match self.value_ty(callee_val).clone() {
+            Ty::Fn { params, .. } => params,
+            _ => Vec::new(),
+        };
         let arg_vals: Vec<(ParamOwnership, ValueId)> = args
             .iter()
-            .map(|a| (ParamOwnership::BorrowIn, self.lower_expr(a.expr)))
+            .enumerate()
+            .map(|(i, a)| {
+                let mut v = self.lower_expr(a.expr);
+                let mode = fn_params
+                    .get(i)
+                    .map_or(ParamOwnership::BorrowIn, |(m, _)| ParamOwnership::from(*m));
+                if let Some((_, pty)) = fn_params.get(i) {
+                    v = self.coerce_if_dyn(v, pty, a.span);
+                }
+                (mode, v)
+            })
             .collect();
-        let _ = callee_val;
         self.emit_val(
             ty,
-            InstKind::CallDirect {
-                callee: "<indirect>".to_owned(),
+            InstKind::CallClosure {
+                callee: callee_val,
                 args: arg_vals,
             },
             span,
-            Provenance::new(PassTag::Lowering, "indirect call"),
+            Provenance::new(PassTag::Lowering, "closure call"),
         )
+    }
+
+    fn coerce_if_dyn(&mut self, val: ValueId, expected: &Ty, span: Span) -> ValueId {
+        if let Ty::DynTrait(tr) = expected
+            && !matches!(self.value_ty(val), Ty::DynTrait(_))
+        {
+            let concrete_ty = match self.value_ty(val) {
+                Ty::Named { name, .. } => name.clone(),
+                other => other.to_string(),
+            };
+            let note = format!("box `{concrete_ty}` as `dyn {tr}`");
+            return self.emit_val(
+                expected.clone(),
+                InstKind::MakeDynObject {
+                    concrete_ty,
+                    trait_name: tr.clone(),
+                    value: val,
+                },
+                span,
+                Provenance::new(PassTag::Lowering, note),
+            );
+        }
+        val
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn ensure_fnref_trampoline(
+        &mut self,
+        fn_name: &str,
+        params: &[(PassMode, Ty)],
+        ret: &Ty,
+        span: Span,
+    ) -> String {
+        let key = (fn_name.to_owned(), format!("{params:?}->{ret}"));
+        if let Some(existing) = self.ctx.fnref_trampolines.get(&key) {
+            return existing.clone();
+        }
+        let tramp_name = format!(
+            "__closure_fnref_{}_{}",
+            fn_name,
+            self.ctx.lifted_closures.len()
+        );
+        let mut locals = Vec::new();
+        let mut mir_params = Vec::with_capacity(params.len() + 1);
+        let mut value_types = Vec::new();
+        let mut insts = Vec::new();
+        let mut call_args = Vec::with_capacity(params.len());
+
+        for (i, (mode, pty)) in params.iter().enumerate() {
+            let slot = LocalSlot(locals.len() as u32);
+            let pname = format!("_a{i}");
+            locals.push(LocalSlotInfo {
+                slot,
+                name: pname.clone(),
+                ty: pty.clone(),
+                kind: local_kind_of(pty, self.ctx.structs),
+                is_mut: false,
+            });
+            mir_params.push(MirParam {
+                slot,
+                name: pname,
+                ownership: ParamOwnership::from(*mode),
+                ty: pty.clone(),
+            });
+            let loaded = ValueId(value_types.len() as u32);
+            value_types.push(pty.clone());
+            insts.push(MirInst {
+                result: Some(loaded),
+                ty: pty.clone(),
+                kind: InstKind::LoadLocal(slot),
+                span,
+                origin: Provenance::new(PassTag::Lowering, "load fnref trampoline arg"),
+            });
+            call_args.push((ParamOwnership::from(*mode), loaded));
+        }
+
+        let env_ty = Ty::Named {
+            name: "RawPtr".to_owned(),
+            args: Vec::new(),
+        };
+        let env_slot = LocalSlot(locals.len() as u32);
+        locals.push(LocalSlotInfo {
+            slot: env_slot,
+            name: "__env".to_owned(),
+            ty: env_ty.clone(),
+            kind: crate::ir::LocalKind::Unboxed,
+            is_mut: false,
+        });
+        mir_params.push(MirParam {
+            slot: env_slot,
+            name: "__env".to_owned(),
+            ownership: ParamOwnership::BorrowIn,
+            ty: env_ty,
+        });
+
+        let ret_val = if *ret == Ty::Unit {
+            insts.push(MirInst {
+                result: None,
+                ty: Ty::Unit,
+                kind: InstKind::CallDirect {
+                    callee: fn_name.to_owned(),
+                    args: call_args,
+                },
+                span,
+                origin: Provenance::new(PassTag::Lowering, format!("fnref trampoline `{fn_name}`")),
+            });
+            None
+        } else {
+            let rv = ValueId(value_types.len() as u32);
+            value_types.push(ret.clone());
+            insts.push(MirInst {
+                result: Some(rv),
+                ty: ret.clone(),
+                kind: InstKind::CallDirect {
+                    callee: fn_name.to_owned(),
+                    args: call_args,
+                },
+                span,
+                origin: Provenance::new(PassTag::Lowering, format!("fnref trampoline `{fn_name}`")),
+            });
+            Some(rv)
+        };
+
+        self.ctx.lifted_closures.push(MirFn {
+            name: tramp_name.clone(),
+            export_symbol: None,
+            is_closure: true,
+            closure_capture_tys: Vec::new(),
+            generic_params: Vec::new(),
+            params: mir_params,
+            ret_ty: ret.clone(),
+            is_fip: false,
+            uses_dps: false,
+            uses_trmc: false,
+            locals,
+            value_types,
+            blocks: vec![MirBlock {
+                id: BlockId(0),
+                label: "entry".to_owned(),
+                params: Vec::new(),
+                insts,
+                term: Terminator::Return(ret_val),
+                is_defer_cleanup: false,
+            }],
+            entry: BlockId(0),
+            capsule_exit_meta: Vec::new(),
+        });
+        self.ctx.fnref_trampolines.insert(key, tramp_name.clone());
+        tramp_name
+    }
+
+    fn resolve_sig_call_args(
+        &mut self,
+        call_id: ExprId,
+        sig: &kolv_types::FnSig,
+        skip_params: usize,
+        args: &[kolv_hir::CallArg],
+        span: Span,
+    ) -> Vec<(ParamOwnership, ValueId)> {
+        let eff_start = skip_params.min(sig.params.len());
+        let eff_params = &sig.params[eff_start..];
+        let def_start = skip_params.min(sig.default_exprs.len());
+        let eff_defaults = &sig.default_exprs[def_start..];
+
+        if eff_params.is_empty() {
+            return args
+                .iter()
+                .map(|a| (ParamOwnership::BorrowIn, self.lower_expr(a.expr)))
+                .collect();
+        }
+
+        let param_map = self.ctx.types.call_arg_params.get(&call_id).cloned();
+        let mut slot_vals: Vec<Option<ValueId>> = vec![None; eff_params.len()];
+        for (i, a) in args.iter().enumerate() {
+            let mut val = self.lower_expr(a.expr);
+            let pidx = param_map
+                .as_ref()
+                .and_then(|m| m.get(i).copied())
+                .unwrap_or(i);
+            if let Some((_, _, pty)) = eff_params.get(pidx) {
+                val = self.coerce_if_dyn(val, pty, a.span);
+                slot_vals[pidx] = Some(val);
+            }
+        }
+        let mut out = Vec::with_capacity(eff_params.len());
+        for (pidx, (_, mode, pty)) in eff_params.iter().enumerate() {
+            let val = if let Some(v) = slot_vals[pidx] {
+                v
+            } else if let Some(Some(def_eid)) = eff_defaults.get(pidx) {
+                let v = self.lower_expr(*def_eid);
+                self.coerce_if_dyn(v, pty, span)
+            } else {
+                self.emit_unit_for_ty(pty, span)
+            };
+            out.push((ParamOwnership::from(*mode), val));
+        }
+        out
     }
 
     fn lower_named_call(
         &mut self,
+        call_id: ExprId,
         name: &str,
         args: &[kolv_hir::CallArg],
         ty: Ty,
         span: Span,
     ) -> ValueId {
         if self.ctx.structs.contains_key(name) {
+            let struct_fields = self.ctx.structs.get(name).cloned().unwrap_or_default();
             let fields = args
                 .iter()
                 .enumerate()
                 .map(|(i, a)| {
                     let fname = a.label.clone().unwrap_or_else(|| format!("_{i}"));
-                    (fname, self.lower_expr(a.expr))
+                    let mut fv = self.lower_expr(a.expr);
+                    let expected_ty = a
+                        .label
+                        .as_deref()
+                        .and_then(|lbl| {
+                            struct_fields
+                                .iter()
+                                .find(|(sf, _)| sf == lbl)
+                                .map(|(_, t)| t)
+                        })
+                        .or_else(|| struct_fields.get(i).map(|(_, t)| t))
+                        .cloned();
+                    if let Some(et) = expected_ty {
+                        fv = self.coerce_if_dyn(fv, &et, a.span);
+                    }
+                    (fname, fv)
                 })
                 .collect();
             return self.emit_val(
@@ -1094,44 +1584,13 @@ impl FnBuilder<'_> {
             );
         }
 
-        let modes = self.ctx.types.fn_sigs.get(name).map_or_default(|sig| {
-            sig.params
-                .iter()
-                .map(|(_, m, _)| ParamOwnership::from(*m))
-                .collect::<Vec<_>>()
-        });
-
-        let call_args: Vec<(ParamOwnership, ValueId)> = args
-            .iter()
-            .enumerate()
-            .map(|(i, a)| {
-                let mut val = self.lower_expr(a.expr);
-                let mut ownership = modes.get(i).copied().unwrap_or(ParamOwnership::BorrowIn);
-                if let Some((_, _, pty)) = self
-                    .ctx
-                    .types
-                    .fn_sigs
-                    .get(name)
-                    .and_then(|s| s.params.get(i))
-                    && let Ty::DynTrait(tr) = pty
-                    && !matches!(self.value_ty(val), Ty::DynTrait(_))
-                {
-                    let cty = self.value_ty(val).to_string();
-                    val = self.emit_val(
-                        pty.clone(),
-                        InstKind::MakeDynObject {
-                            concrete_ty: cty,
-                            trait_name: tr.clone(),
-                            value: val,
-                        },
-                        a.span,
-                        Provenance::new(PassTag::Lowering, "box explicit dyn Trait"),
-                    );
-                    ownership = ParamOwnership::BorrowIn;
-                }
-                (ownership, val)
-            })
-            .collect();
+        let call_args = if let Some(sig) = self.ctx.types.fn_sigs.get(name).cloned() {
+            self.resolve_sig_call_args(call_id, &sig, 0, args, span)
+        } else {
+            args.iter()
+                .map(|a| (ParamOwnership::BorrowIn, self.lower_expr(a.expr)))
+                .collect()
+        };
 
         self.emit_val(
             ty,
@@ -1144,6 +1603,7 @@ impl FnBuilder<'_> {
         )
     }
 
+    #[allow(clippy::too_many_lines)]
     fn lower_method_call(
         &mut self,
         call_id: ExprId,
@@ -1186,36 +1646,84 @@ impl FnBuilder<'_> {
             );
         }
 
-        let bundle_mode = self
-            .ctx
-            .safety
-            .bundle_modes
-            .get(&call_id)
-            .copied()
-            .unwrap_or(if mut_method {
-                PassMode::Inout
-            } else {
-                PassMode::In
-            });
-
-        let mut call_args = vec![(ParamOwnership::from(bundle_mode), recv_val)];
-        for a in args {
-            call_args.push((ParamOwnership::BorrowIn, self.lower_expr(a.expr)));
-        }
+        let vec_elem_ty = match &base_ty {
+            Ty::Named {
+                name: col,
+                args: ca,
+            } if col == "Vec" => ca.first().cloned(),
+            _ => None,
+        };
 
         let res = if let Ty::DynTrait(tr) = &base_ty {
+            let mut dyn_args = Vec::with_capacity(args.len());
+            for a in args {
+                dyn_args.push((ParamOwnership::BorrowIn, self.lower_expr(a.expr)));
+            }
             self.emit_val(
                 ty,
                 InstKind::CallDynTrait {
                     trait_name: tr.clone(),
                     method: name.to_owned(),
                     receiver: recv_val,
-                    args: call_args.into_iter().skip(1).collect(),
+                    args: dyn_args,
                 },
                 span,
                 Provenance::new(PassTag::Lowering, format!("dyn {tr}.{name}")),
             )
+        } else if let Ty::Named {
+            name: self_name, ..
+        } = &base_ty
+            && let Some(sig) = self
+                .ctx
+                .types
+                .impl_methods
+                .get(&(self_name.clone(), name.to_owned()))
+                .cloned()
+        {
+            let self_own = sig
+                .params
+                .first()
+                .map_or(ParamOwnership::BorrowIn, |(_, m, _)| {
+                    ParamOwnership::from(*m)
+                });
+            let mut call_args = vec![(self_own, recv_val)];
+            call_args.extend(self.resolve_sig_call_args(call_id, &sig, 1, args, span));
+            let qualified = format!("{self_name}.{name}");
+            self.emit_val(
+                ty,
+                InstKind::CallDirect {
+                    callee: qualified,
+                    args: call_args,
+                },
+                span,
+                Provenance::new(
+                    PassTag::Lowering,
+                    format!("impl method `{self_name}.{name}`"),
+                ),
+            )
         } else {
+            let bundle_mode = self
+                .ctx
+                .safety
+                .bundle_modes
+                .get(&call_id)
+                .copied()
+                .unwrap_or(if mut_method {
+                    PassMode::Inout
+                } else {
+                    PassMode::In
+                });
+            let mut call_args = vec![(ParamOwnership::from(bundle_mode), recv_val)];
+            for (i, a) in args.iter().enumerate() {
+                let mut av = self.lower_expr(a.expr);
+                if name == "push"
+                    && i == 0
+                    && let Some(et) = &vec_elem_ty
+                {
+                    av = self.coerce_if_dyn(av, et, a.span);
+                }
+                call_args.push((ParamOwnership::BorrowIn, av));
+            }
             self.emit_val(
                 ty,
                 InstKind::CallDirect {
@@ -1270,6 +1778,7 @@ impl FnBuilder<'_> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn lower_closure(
         &mut self,
         params: &[kolv_hir::ClosureParam],
@@ -1279,23 +1788,216 @@ impl FnBuilder<'_> {
         span: Span,
     ) -> ValueId {
         let is_esc = matches!(ty, Ty::Fn { is_esc: true, .. });
-        let sym = format!("closure_{}", self.synthetic_counter);
+        let sym = format!("__closure_{}_{}", self.fn_name, self.synthetic_counter);
         self.synthetic_counter += 1;
-        let _ = params;
-        for &sid in body_stmts {
-            self.lower_single_stmt(sid);
+
+        let rawptr_ty = Ty::Named {
+            name: "RawPtr".to_owned(),
+            args: Vec::new(),
+        };
+        let raw_caps = collect_closure_captures(self.ctx.module, params, body_stmts, body_expr);
+        let mut capture_vals = Vec::with_capacity(raw_caps.len());
+        let mut capture_tys = Vec::with_capacity(raw_caps.len());
+        let mut cap_map: FxHashMap<LocalId, (u32, bool)> = FxHashMap::default();
+
+        for (cap_lid, mutated) in raw_caps {
+            let cap_ty = self
+                .ctx
+                .types
+                .local_types
+                .get(cap_lid.0 as usize)
+                .cloned()
+                .filter(|t| !matches!(t, Ty::Error))
+                .unwrap_or(Ty::Int);
+            let idx = u32::try_from(capture_vals.len()).unwrap_or(0);
+            if let Some(&parent_slot) = self.hir_to_slot.get(&cap_lid) {
+                let by_ref = mutated && !is_esc;
+                if by_ref {
+                    let addr = self.emit_val(
+                        rawptr_ty.clone(),
+                        InstKind::AddrOfLocal(parent_slot),
+                        span,
+                        Provenance::new(PassTag::Lowering, "address of mutable capture"),
+                    );
+                    capture_vals.push(addr);
+                    capture_tys.push(rawptr_ty.clone());
+                } else {
+                    let v = self.emit_val(
+                        cap_ty.clone(),
+                        InstKind::LoadLocal(parent_slot),
+                        span,
+                        Provenance::new(PassTag::Lowering, "capture local into closure"),
+                    );
+                    capture_vals.push(v);
+                    capture_tys.push(cap_ty);
+                }
+                cap_map.insert(cap_lid, (idx, by_ref));
+            } else if let Some((parent_env_slot, parent_caps)) = &self.capture_env
+                && let Some(&(p_idx, p_by_ref)) = parent_caps.get(&cap_lid)
+            {
+                let p_env_s = *parent_env_slot;
+                let p_env = self.emit_val(
+                    rawptr_ty.clone(),
+                    InstKind::LoadLocal(p_env_s),
+                    span,
+                    Provenance::new(PassTag::Lowering, "load parent closure env"),
+                );
+                let v = self.emit_val(
+                    cap_ty.clone(),
+                    InstKind::ClosureEnvLoad {
+                        env: p_env,
+                        index: p_idx,
+                        by_ref: p_by_ref,
+                    },
+                    span,
+                    Provenance::new(PassTag::Lowering, "forward capture into nested closure"),
+                );
+                capture_vals.push(v);
+                capture_tys.push(cap_ty);
+                cap_map.insert(cap_lid, (idx, false));
+            }
         }
-        if let Some(be) = body_expr
-            && !self.terminated
-        {
-            let _ = self.lower_expr(be);
+
+        let (fn_param_tys, fn_ret_ty) = match &ty {
+            Ty::Fn {
+                params: ps, ret, ..
+            } => (
+                Some(ps.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>()),
+                Some((**ret).clone()),
+            ),
+            _ => (None, None),
+        };
+        let mut child_ret = fn_ret_ty
+            .filter(|t| !matches!(t, Ty::Error | Ty::Infer(_)))
+            .or_else(|| body_expr.map(|be| self.expr_ty(be)))
+            .unwrap_or(Ty::Unit);
+        if matches!(child_ret, Ty::Error | Ty::Infer(_)) {
+            child_ret = Ty::Unit;
         }
+
+        let mut lifted_closures = Vec::new();
+        let entry = BlockId(0);
+        let child_fn = {
+            let child_ctx = LowerCtx {
+                module: self.ctx.module,
+                types: self.ctx.types,
+                safety: self.ctx.safety,
+                summary: self.ctx.summary,
+                structs: self.ctx.structs,
+                strings: self.ctx.strings,
+                string_map: self.ctx.string_map,
+                lifted_closures: &mut lifted_closures,
+                fnref_trampolines: self.ctx.fnref_trampolines,
+            };
+            let mut cb = FnBuilder {
+                ctx: child_ctx,
+                fn_name: sym.clone(),
+                ret_ty: child_ret.clone(),
+                capture_env: None,
+                blocks: vec![MirBlock {
+                    id: entry,
+                    label: "entry".to_owned(),
+                    params: Vec::new(),
+                    insts: Vec::new(),
+                    term: Terminator::Unreachable,
+                    is_defer_cleanup: false,
+                }],
+                cur_bb: entry,
+                locals: Vec::new(),
+                hir_to_slot: FxHashMap::default(),
+                value_types: Vec::new(),
+                loop_stack: Vec::new(),
+                defer_stack: Vec::new(),
+                capsule_exit_meta: Vec::new(),
+                terminated: false,
+                synthetic_counter: 0,
+            };
+
+            let mut mir_params = Vec::with_capacity(params.len() + 1);
+            for (i, cp) in params.iter().enumerate() {
+                let pty = cb
+                    .ctx
+                    .types
+                    .local_types
+                    .get(cp.local.0 as usize)
+                    .cloned()
+                    .filter(|t| !matches!(t, Ty::Error | Ty::Infer(_)))
+                    .or_else(|| fn_param_tys.as_ref().and_then(|v| v.get(i).cloned()))
+                    .or_else(|| cp.ty.as_ref().map(|t| resolve_type_expr(t, &[])))
+                    .unwrap_or(Ty::Int);
+                let slot = cb.ensure_local_slot(cp.local, &pty);
+                let pname = cb.ctx.module.local(cp.local).name.clone();
+                mir_params.push(MirParam {
+                    slot,
+                    name: pname,
+                    ownership: ParamOwnership::from(cp.mode),
+                    ty: pty,
+                });
+            }
+
+            let env_slot = LocalSlot(cb.locals.len() as u32);
+            cb.locals.push(LocalSlotInfo {
+                slot: env_slot,
+                name: "__env".to_owned(),
+                ty: rawptr_ty.clone(),
+                kind: crate::ir::LocalKind::Unboxed,
+                is_mut: false,
+            });
+            mir_params.push(MirParam {
+                slot: env_slot,
+                name: "__env".to_owned(),
+                ownership: ParamOwnership::BorrowIn,
+                ty: rawptr_ty,
+            });
+            cb.capture_env = Some((env_slot, cap_map));
+
+            let stmt_tail = cb.lower_stmt_list(body_stmts, span);
+            let expr_tail = if let Some(be) = body_expr
+                && !cb.terminated
+            {
+                Some(cb.lower_expr(be))
+            } else {
+                stmt_tail
+            };
+
+            if !cb.terminated {
+                let coerced = expr_tail.map(|v| cb.coerce_if_dyn(v, &child_ret, span));
+                cb.emit_scope_cleanups(span);
+                let ret_val = if child_ret == Ty::Unit {
+                    None
+                } else {
+                    Some(coerced.unwrap_or_else(|| cb.emit_unit_for_ty(&child_ret, span)))
+                };
+                cb.finish_term(Terminator::Return(ret_val));
+            }
+
+            MirFn {
+                name: sym.clone(),
+                export_symbol: None,
+                is_closure: true,
+                closure_capture_tys: capture_tys,
+                generic_params: Vec::new(),
+                params: mir_params,
+                ret_ty: child_ret,
+                is_fip: false,
+                uses_dps: false,
+                uses_trmc: false,
+                locals: cb.locals,
+                value_types: cb.value_types,
+                blocks: cb.blocks,
+                entry,
+                capsule_exit_meta: cb.capsule_exit_meta,
+            }
+        };
+        self.ctx.lifted_closures.push(child_fn);
+        self.ctx.lifted_closures.extend(lifted_closures);
+
         self.emit_val(
             ty,
             InstKind::MakeClosure {
                 fn_name: sym,
                 is_esc,
-                captures: Vec::new(),
+                captures: capture_vals,
             },
             span,
             Provenance::new(PassTag::Lowering, "closure"),
@@ -1308,7 +2010,7 @@ impl FnBuilder<'_> {
         then_stmts: &[StmtId],
         elifs: &[(ExprId, Vec<StmtId>)],
         else_stmts: Option<&[StmtId]>,
-        ty: Ty,
+        ty: &Ty,
         span: Span,
     ) -> ValueId {
         let cond_v = self.lower_expr(cond);
@@ -1329,7 +2031,10 @@ impl FnBuilder<'_> {
         self.switch_to(then_bb);
         let then_tail = self.lower_stmt_list(then_stmts, span);
         if !self.terminated {
-            let v = then_tail.unwrap_or_else(|| self.emit_unit_for_ty(&ty, span));
+            let v = match then_tail {
+                Some(tv) => self.coerce_if_dyn(tv, ty, span),
+                None => self.emit_unit_for_ty(ty, span),
+            };
             self.finish_term(Terminator::Goto {
                 target: merge_bb,
                 args: vec![v],
@@ -1340,6 +2045,7 @@ impl FnBuilder<'_> {
         if let Some((ec, eb)) = elifs.first() {
             let nested = self.lower_if(*ec, eb, &elifs[1..], else_stmts, ty, span);
             if !self.terminated {
+                let nested = self.coerce_if_dyn(nested, ty, span);
                 self.finish_term(Terminator::Goto {
                     target: merge_bb,
                     args: vec![nested],
@@ -1348,14 +2054,17 @@ impl FnBuilder<'_> {
         } else if let Some(estmts) = else_stmts {
             let else_tail = self.lower_stmt_list(estmts, span);
             if !self.terminated {
-                let v = else_tail.unwrap_or_else(|| self.emit_unit_for_ty(&ty, span));
+                let v = match else_tail {
+                    Some(ev) => self.coerce_if_dyn(ev, ty, span),
+                    None => self.emit_unit_for_ty(ty, span),
+                };
                 self.finish_term(Terminator::Goto {
                     target: merge_bb,
                     args: vec![v],
                 });
             }
         } else {
-            let u = self.emit_unit_for_ty(&ty, span);
+            let u = self.emit_unit_for_ty(ty, span);
             self.finish_term(Terminator::Goto {
                 target: merge_bb,
                 args: vec![u],
@@ -1411,9 +2120,10 @@ impl FnBuilder<'_> {
             self.bind_pattern(arm.pat, scrut_val, &scrut_ty, &mut unused, arm.span);
             let arm_stmt_tail = self.lower_stmt_list(&arm.body_stmts, arm.span);
             let arm_val = if let Some(be) = arm.body_expr {
-                self.lower_expr(be)
+                let v = self.lower_expr(be);
+                self.coerce_if_dyn(v, ty, arm.span)
             } else if let Some(sv) = arm_stmt_tail {
-                sv
+                self.coerce_if_dyn(sv, ty, arm.span)
             } else {
                 self.emit_unit_for_ty(ty, arm.span)
             };
@@ -1698,5 +2408,328 @@ fn resolve_type_expr(te: &TypeExpr, gps: &[String]) -> Ty {
                 },
             }
         }
+    }
+}
+
+fn collect_closure_captures(
+    module: &HirModule,
+    params: &[kolv_hir::ClosureParam],
+    body_stmts: &[StmtId],
+    body_expr: Option<ExprId>,
+) -> Vec<(LocalId, bool)> {
+    let mut declared = FxHashSet::default();
+    for cp in params {
+        declared.insert(cp.local);
+    }
+    collect_declared_in_stmts(module, body_stmts, &mut declared);
+    if let Some(be) = body_expr {
+        collect_declared_in_expr(module, be, &mut declared);
+    }
+
+    let mut order = Vec::new();
+    let mut seen = FxHashSet::default();
+    let mut mutated = FxHashSet::default();
+    for &sid in body_stmts {
+        collect_uses_in_stmt(module, sid, &declared, &mut order, &mut seen, &mut mutated);
+    }
+    if let Some(be) = body_expr {
+        collect_uses_in_expr(module, be, &declared, &mut order, &mut seen, &mut mutated);
+    }
+    order
+        .into_iter()
+        .map(|lid| (lid, mutated.contains(&lid)))
+        .collect()
+}
+
+fn collect_declared_in_pat(module: &HirModule, pat: PatId, out: &mut FxHashSet<LocalId>) {
+    match &module.pat(pat).kind {
+        PatKind::Bind { local, .. } => {
+            out.insert(*local);
+        }
+        PatKind::Tuple(ps) | PatKind::Constructor { args: ps, .. } => {
+            for &p in ps {
+                collect_declared_in_pat(module, p, out);
+            }
+        }
+        PatKind::Wildcard | PatKind::Literal(_) | PatKind::Range { .. } | PatKind::Error => {}
+    }
+}
+
+fn collect_declared_in_stmts(module: &HirModule, stmts: &[StmtId], out: &mut FxHashSet<LocalId>) {
+    for &sid in stmts {
+        match &module.stmt(sid).kind {
+            StmtKind::Let { pat, init, .. } => {
+                collect_declared_in_pat(module, *pat, out);
+                collect_declared_in_expr(module, *init, out);
+            }
+            StmtKind::With { pat, init, body }
+            | StmtKind::For {
+                pat,
+                iter: init,
+                body,
+            } => {
+                collect_declared_in_pat(module, *pat, out);
+                collect_declared_in_expr(module, *init, out);
+                collect_declared_in_stmts(module, body, out);
+            }
+            StmtKind::While { cond, body } => {
+                collect_declared_in_expr(module, *cond, out);
+                collect_declared_in_stmts(module, body, out);
+            }
+            StmtKind::Return { expr: Some(e) }
+            | StmtKind::Expr { expr: e }
+            | StmtKind::Defer { expr: e } => collect_declared_in_expr(module, *e, out),
+            StmtKind::Assign { target, value, .. } => {
+                collect_declared_in_expr(module, *target, out);
+                collect_declared_in_expr(module, *value, out);
+            }
+            StmtKind::Return { expr: None } | StmtKind::Break | StmtKind::Continue => {}
+        }
+    }
+}
+
+fn collect_declared_in_expr(module: &HirModule, eid: ExprId, out: &mut FxHashSet<LocalId>) {
+    match &module.expr(eid).kind {
+        ExprKind::Closure {
+            params,
+            body_stmts,
+            body_expr,
+        } => {
+            for cp in params {
+                out.insert(cp.local);
+            }
+            collect_declared_in_stmts(module, body_stmts, out);
+            if let Some(be) = body_expr {
+                collect_declared_in_expr(module, *be, out);
+            }
+        }
+        ExprKind::If {
+            cond,
+            then_stmts,
+            elifs,
+            else_stmts,
+        } => {
+            collect_declared_in_expr(module, *cond, out);
+            collect_declared_in_stmts(module, then_stmts, out);
+            for (ec, eb) in elifs {
+                collect_declared_in_expr(module, *ec, out);
+                collect_declared_in_stmts(module, eb, out);
+            }
+            if let Some(es) = else_stmts {
+                collect_declared_in_stmts(module, es, out);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_declared_in_expr(module, *scrutinee, out);
+            for arm in arms {
+                collect_declared_in_pat(module, arm.pat, out);
+                collect_declared_in_stmts(module, &arm.body_stmts, out);
+                if let Some(be) = arm.body_expr {
+                    collect_declared_in_expr(module, be, out);
+                }
+            }
+        }
+        ExprKind::Unary { expr, .. } | ExprKind::Field { base: expr, .. } | ExprKind::Try(expr) => {
+            collect_declared_in_expr(module, *expr, out);
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            collect_declared_in_expr(module, *lhs, out);
+            collect_declared_in_expr(module, *rhs, out);
+        }
+        ExprKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                collect_declared_in_expr(module, *s, out);
+            }
+            if let Some(e) = end {
+                collect_declared_in_expr(module, *e, out);
+            }
+        }
+        ExprKind::Call { callee, args } => {
+            collect_declared_in_expr(module, *callee, out);
+            for a in args {
+                collect_declared_in_expr(module, a.expr, out);
+            }
+        }
+        ExprKind::Index { base, args } => {
+            collect_declared_in_expr(module, *base, out);
+            for &a in args {
+                collect_declared_in_expr(module, a, out);
+            }
+        }
+        ExprKind::Tuple(es) | ExprKind::List(es) => {
+            for &e in es {
+                collect_declared_in_expr(module, e, out);
+            }
+        }
+        ExprKind::Literal { .. } | ExprKind::Path { .. } | ExprKind::Error => {}
+    }
+}
+
+fn collect_uses_in_stmt(
+    module: &HirModule,
+    sid: StmtId,
+    declared: &FxHashSet<LocalId>,
+    order: &mut Vec<LocalId>,
+    seen: &mut FxHashSet<LocalId>,
+    mutated: &mut FxHashSet<LocalId>,
+) {
+    match &module.stmt(sid).kind {
+        StmtKind::Let { init, .. } => {
+            collect_uses_in_expr(module, *init, declared, order, seen, mutated);
+        }
+        StmtKind::With { init, body, .. }
+        | StmtKind::For {
+            iter: init, body, ..
+        } => {
+            collect_uses_in_expr(module, *init, declared, order, seen, mutated);
+            for &s in body {
+                collect_uses_in_stmt(module, s, declared, order, seen, mutated);
+            }
+        }
+        StmtKind::While { cond, body } => {
+            collect_uses_in_expr(module, *cond, declared, order, seen, mutated);
+            for &s in body {
+                collect_uses_in_stmt(module, s, declared, order, seen, mutated);
+            }
+        }
+        StmtKind::Assign { target, value, .. } => {
+            if let Some(lid) = closure_expr_root_local(module, *target)
+                && !declared.contains(&lid)
+            {
+                mutated.insert(lid);
+            }
+            collect_uses_in_expr(module, *target, declared, order, seen, mutated);
+            collect_uses_in_expr(module, *value, declared, order, seen, mutated);
+        }
+        StmtKind::Return { expr: Some(e) }
+        | StmtKind::Expr { expr: e }
+        | StmtKind::Defer { expr: e } => {
+            collect_uses_in_expr(module, *e, declared, order, seen, mutated);
+        }
+        StmtKind::Return { expr: None } | StmtKind::Break | StmtKind::Continue => {}
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn collect_uses_in_expr(
+    module: &HirModule,
+    eid: ExprId,
+    declared: &FxHashSet<LocalId>,
+    order: &mut Vec<LocalId>,
+    seen: &mut FxHashSet<LocalId>,
+    mutated: &mut FxHashSet<LocalId>,
+) {
+    match &module.expr(eid).kind {
+        ExprKind::Path {
+            local: Some(lid), ..
+        } => {
+            if !declared.contains(lid) && seen.insert(*lid) {
+                order.push(*lid);
+            }
+        }
+        ExprKind::Unary { expr, .. } | ExprKind::Field { base: expr, .. } | ExprKind::Try(expr) => {
+            collect_uses_in_expr(module, *expr, declared, order, seen, mutated);
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            collect_uses_in_expr(module, *lhs, declared, order, seen, mutated);
+            collect_uses_in_expr(module, *rhs, declared, order, seen, mutated);
+        }
+        ExprKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                collect_uses_in_expr(module, *s, declared, order, seen, mutated);
+            }
+            if let Some(e) = end {
+                collect_uses_in_expr(module, *e, declared, order, seen, mutated);
+            }
+        }
+        ExprKind::Call { callee, args } => {
+            if let ExprKind::Field { base, name } = &module.expr(*callee).kind
+                && matches!(
+                    name.as_str(),
+                    "push" | "pop" | "insert" | "remove" | "entry" | "clear"
+                )
+                && let Some(lid) = closure_expr_root_local(module, *base)
+                && !declared.contains(&lid)
+            {
+                mutated.insert(lid);
+            }
+            collect_uses_in_expr(module, *callee, declared, order, seen, mutated);
+            for a in args {
+                if a.explicit_inout
+                    && let Some(lid) = closure_expr_root_local(module, a.expr)
+                    && !declared.contains(&lid)
+                {
+                    mutated.insert(lid);
+                }
+                collect_uses_in_expr(module, a.expr, declared, order, seen, mutated);
+            }
+        }
+        ExprKind::Index { base, args } => {
+            collect_uses_in_expr(module, *base, declared, order, seen, mutated);
+            for &a in args {
+                collect_uses_in_expr(module, a, declared, order, seen, mutated);
+            }
+        }
+        ExprKind::Tuple(es) | ExprKind::List(es) => {
+            for &e in es {
+                collect_uses_in_expr(module, e, declared, order, seen, mutated);
+            }
+        }
+        ExprKind::Closure {
+            body_stmts,
+            body_expr,
+            ..
+        } => {
+            for &s in body_stmts {
+                collect_uses_in_stmt(module, s, declared, order, seen, mutated);
+            }
+            if let Some(be) = body_expr {
+                collect_uses_in_expr(module, *be, declared, order, seen, mutated);
+            }
+        }
+        ExprKind::If {
+            cond,
+            then_stmts,
+            elifs,
+            else_stmts,
+        } => {
+            collect_uses_in_expr(module, *cond, declared, order, seen, mutated);
+            for &s in then_stmts {
+                collect_uses_in_stmt(module, s, declared, order, seen, mutated);
+            }
+            for (ec, eb) in elifs {
+                collect_uses_in_expr(module, *ec, declared, order, seen, mutated);
+                for &s in eb {
+                    collect_uses_in_stmt(module, s, declared, order, seen, mutated);
+                }
+            }
+            if let Some(es) = else_stmts {
+                for &s in es {
+                    collect_uses_in_stmt(module, s, declared, order, seen, mutated);
+                }
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_uses_in_expr(module, *scrutinee, declared, order, seen, mutated);
+            for arm in arms {
+                for &s in &arm.body_stmts {
+                    collect_uses_in_stmt(module, s, declared, order, seen, mutated);
+                }
+                if let Some(be) = arm.body_expr {
+                    collect_uses_in_expr(module, be, declared, order, seen, mutated);
+                }
+            }
+        }
+        ExprKind::Literal { .. } | ExprKind::Path { .. } | ExprKind::Error => {}
+    }
+}
+
+fn closure_expr_root_local(module: &HirModule, eid: ExprId) -> Option<LocalId> {
+    match &module.expr(eid).kind {
+        ExprKind::Path { local, .. } => *local,
+        ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => {
+            closure_expr_root_local(module, *base)
+        }
+        _ => None,
     }
 }
